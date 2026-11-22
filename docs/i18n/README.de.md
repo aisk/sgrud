@@ -12,13 +12,15 @@ sgrud hält das Ziel nie an und instrumentiert es nicht. Es liest den Interprete
 
 ## Funktionen
 
-- **Process**: der Speicher so weit aufgeschlüsselt, wie es die Plattform erlaubt, CPU, Page Faults, Limits, das CPU-Kontingent und die Drosselung der cgroup sowie die Kindprozesse, wobei die Python-Interpreter darunter markiert werden.
+- **Process**: der Speicher so weit aufgeschlüsselt, wie es die Plattform erlaubt, CPU, Page Faults, I/O, Kontextwechsel, Limits, Kontingent, Drosselung und Druck der cgroup sowie die Kindprozesse, wobei die Python-Interpreter darunter markiert werden. Wählen Sie ein Python-Kind und drücken Sie Enter, um es zu untersuchen, und `b`, um zurückzukehren.
 - **Threads**: jeder Thread mit Zustand, CPU-Anteil, aktuellem Python-Stack und, unter Linux, dem Systemaufruf, in dem er blockiert.
 - **Tasks**: der asyncio-Taskbaum, jeder Task mit den Coroutine-Frames, in denen er wartet.
 - **GC**: die auf Collections entfallende Zeit, die Collection-Rate, verfolgte Objekte, eine Historie der Collections und die Funktionen, aus denen sie ausgelöst wurden.
-- **Hotspots** und **Flame**: ein Hintergrund-Sampling-Profiler mit den Modi CPU, wall, GIL, exception und asyncio-Task, dargestellt als Tabelle oder als Flame Graph.
+- **Hotspots** und **Flame**: ein Hintergrund-Sampling-Profiler mit den Modi CPU, wall, GIL, exception und asyncio-Task, dargestellt als Tabelle oder als Flame Graph, kumuliert oder über die letzten 30 Sekunden / 5 Minuten.
 - **IPC**: offene Deskriptoren, Pipes und wer ihre anderen Enden hält, Sockets, Shared Memory und Dateisperren, für den Prozess, der hängt.
-- `sgrud dump` gibt dasselbe als Text oder JSON aus, `sgrud profile` tastet eine Weile ab und schreibt jedes Tachyon-Format, und `sgrud probe` fragt das Ziel nach dem, was der Speicher allein nicht zeigen kann. `--web` stellt die Oberfläche im Browser bereit.
+- `sgrud diagnose` beobachtet das Ziel einige Sekunden lang und meldet, was auffällt: eine blockierte asyncio-Event-Loop, hängende oder verklemmte Threads, Konkurrenz um den GIL, Zeit im GC, Speicher nahe am Limit, CPU-Mangel, knapp werdende Deskriptoren. `sgrud watch` sichert einen Snapshot, die Befunde und einen Flame Graph, sobald eine Bedingung wie `rss > 2G` oder `cpu > 90 for 10s` zutrifft.
+- `sgrud ps` listet die Python-Prozesse auf, die sgrud untersuchen kann, und ein Ziel lässt sich statt per pid auch über einen Teil seiner Befehlszeile angeben.
+- `sgrud dump` gibt dasselbe als Text oder JSON aus, `sgrud profile` tastet eine Weile ab und schreibt jedes Tachyon-Format, und `sgrud probe` fragt das Ziel nach dem, was der Speicher allein nicht zeigen kann, einschließlich tracemalloc und des Wachstums je Typ. `--web` stellt die Oberfläche im Browser bereit, geschützt durch ein für jeden Lauf erzeugtes Zugriffstoken.
 - Eine `Monitor`-Klasse, die einfache Dataclasses zurückgibt, sodass all das auch als Bibliothek verfügbar ist.
 
 ## Installation
@@ -35,17 +37,21 @@ Speicher, CPU und Thread-Namen funktionieren für jeden Prozess, der Ihnen gehö
 ## Verwendung
 
 ```
+sgrud                               die Python-Prozesse auflisten, die sgrud untersuchen kann
 sgrud PID                           interaktive Terminaloberfläche
+sgrud myapp                         dasselbe für den einzigen Python-Prozess mit "myapp" in der Befehlszeile
 sgrud run -- python app.py          das Ziel als Kindprozess starten und untersuchen
 sgrud PID --web                     dieselbe Oberfläche im Browser
 
-sgrud dump PID                      ein Textschnappschuss, --json für JSON
-sgrud profile PID -d 30 --mode gil  30 s lang den GIL-Inhaber abtasten, die heißesten Funktionen ausgeben
-sgrud profile PID -o out.html       stattdessen einen Flame-Graph schreiben
-sgrud probe PID                     ein Skript im Ziel ausführen: gc-Schwellen, Allokator, Threads
+sgrud diagnose PID                  5 s beobachten und melden, was auffällt
+sgrud watch PID --when 'rss > 2G'   Belege sichern, sobald die Bedingung zutrifft
+sgrud dump PID                      ein Text-Snapshot, mit --json als JSON
+sgrud profile PID -d 30 --mode gil  den GIL-Halter 30 s abtasten, die heißesten Funktionen ausgeben
+sgrud profile PID -o out.html       stattdessen einen Flame Graph schreiben
+sgrud probe PID --diff 30           ein Skript zweimal im Ziel ausführen und zeigen, welche Typen gewachsen sind
 ```
 
-`examples/demo_app.py` bringt etwas auf jeden Tab. Starten Sie es und richten Sie sgrud auf die ausgegebene pid.
+`examples/demo_app.py` bringt etwas auf jeden Tab. Starten Sie es und richten Sie sgrud darauf: `sgrud demo_app`.
 
 Aus Python:
 
@@ -59,7 +65,7 @@ with Monitor.attach(pid) as m:  # or Monitor.spawn(["python", "app.py"])
         print(t.tid, t.name, t.status.describe(), t.frames[:1])
 ```
 
-Die [Referenz](../reference.md) behandelt jeden Befehl und jede Option, die Sampling-Modi und Ausgabeformate, die Tasten und Tabs der TUI, die Bibliothek, was jede Plattform meldet und wie Sie die Berechtigungen bekommen.
+Die [Referenz](../reference.md) behandelt jeden Befehl, jede Option und jeden Exit-Status, die Diagnoseregeln und watch-Bedingungen, die Sampling-Modi und Ausgabeformate, die Tasten und Tabs der TUI, die Bibliothek, was jede Plattform meldet und wie Sie die Berechtigungen bekommen.
 
 ## Entwicklung
 

@@ -12,13 +12,15 @@ sgrud 从不暂停或插桩目标进程。它通过 CPython 3.15 的 `_remote_de
 
 ## 功能
 
-- **Process**：在平台允许的范围内拆分内存，还有 CPU、缺页、资源限制、cgroup 的配额和节流情况，以及子进程列表，其中的 Python 解释器会被标出。
+- **Process**：在平台允许的范围内拆分内存，还有 CPU、缺页、I/O、上下文切换、资源限制、cgroup 的配额、节流和压力，以及子进程列表，其中的 Python 解释器会被标出。选中一个 Python 子进程按 Enter 即可观察它，按 `b` 返回。
 - **Threads**：每个线程的状态、CPU 占比、实时 Python 调用栈，在 Linux 上还有它阻塞在哪个系统调用上。
 - **Tasks**：asyncio 任务树，每个任务附带它停留的协程帧。
 - **GC**：回收占用的时间、回收速率、被追踪的对象数、回收历史以及触发回收的函数。
-- **Hotspots** 和 **Flame**：后台采样分析器，支持 CPU、wall、GIL、异常和 asyncio 任务模式，以表格或火焰图展示。
+- **Hotspots** 和 **Flame**：后台采样分析器，支持 CPU、wall、GIL、异常和 asyncio 任务模式，以表格或火焰图展示，可以看累计数据，也可以只看最近 30 秒或 5 分钟。
 - **IPC**：打开的描述符、管道及其另一端的持有者、socket、共享内存和文件锁，给挂住的进程准备。
-- `sgrud dump` 以文本或 JSON 输出同样的内容，`sgrud profile` 采样一段时间并写出任意 Tachyon 格式，`sgrud probe` 向目标询问仅靠读内存无法得到的信息。`--web` 把界面提供给浏览器。
+- `sgrud diagnose` 观察目标几秒钟，报告其中值得注意的情况：被阻塞的 asyncio 事件循环、卡住或死锁的线程、GIL 争用、GC 耗时、接近上限的内存、CPU 饥饿、即将耗尽的描述符。`sgrud watch` 在 `rss > 2G` 或 `cpu > 90 for 10s` 之类的条件成立时，保存快照、诊断结果和一张火焰图。
+- `sgrud ps` 列出 sgrud 可以观察的 Python 进程，目标也可以用命令行中的一部分代替 pid 来指定。
+- `sgrud dump` 以文本或 JSON 输出同样的内容，`sgrud profile` 采样一段时间并写出任意 Tachyon 格式，`sgrud probe` 向目标询问仅靠读内存无法得到的信息，包括 tracemalloc 和各类型对象数的增长。`--web` 把界面提供给浏览器，并用每次运行生成的访问令牌加以保护。
 - `Monitor` 类返回普通的 dataclass，因此这一切都可以作为库使用。
 
 ## 安装
@@ -35,17 +37,21 @@ pip install "sgrud[web]"    # 加上 --web 支持
 ## 用法
 
 ```
+sgrud                               列出 sgrud 可以观察的 Python 进程
 sgrud PID                           交互式终端界面
+sgrud myapp                         同上，目标是命令行中含有 "myapp" 的那个 Python 进程
 sgrud run -- python app.py          以子进程方式启动目标并观察它
 sgrud PID --web                     同一界面，改为在浏览器中打开
 
+sgrud diagnose PID                  观察 5 秒，报告值得注意的情况
+sgrud watch PID --when 'rss > 2G'   条件成立时保存证据
 sgrud dump PID                      输出一次文本快照，加 --json 输出 JSON
 sgrud profile PID -d 30 --mode gil  采样持有 GIL 的线程 30 秒，打印最热的函数
 sgrud profile PID -o out.html       改为写出火焰图
-sgrud probe PID                     在目标里运行一段脚本：gc 阈值、分配器、线程
+sgrud probe PID --diff 30           在目标里运行两次脚本，显示哪些类型的对象变多了
 ```
 
-`examples/demo_app.py` 让每个标签页都有内容。启动它，再把 sgrud 指向它打印出的 pid。
+`examples/demo_app.py` 让每个标签页都有内容。启动它，再把 sgrud 指向它：`sgrud demo_app`。
 
 在 Python 中使用：
 
@@ -59,7 +65,7 @@ with Monitor.attach(pid) as m:  # or Monitor.spawn(["python", "app.py"])
         print(t.tid, t.name, t.status.describe(), t.frames[:1])
 ```
 
-[参考文档](../reference.md)涵盖每个命令和选项、采样模式和输出格式、TUI 的按键和标签页、库的用法、各平台提供的信息以及如何获得权限。
+[参考文档](../reference.md)涵盖每个命令、选项和退出状态、诊断规则和 watch 条件、采样模式和输出格式、TUI 的按键和标签页、库的用法、各平台提供的信息以及如何获得权限。
 
 ## 开发
 

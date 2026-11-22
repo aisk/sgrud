@@ -12,14 +12,16 @@ sgrud n'arrête ni n'instrumente jamais la cible. Il lit l'état de l'interprét
 
 ## Fonctionnalités
 
-- **Process** : la mémoire détaillée autant que la plateforme le permet, le CPU, les défauts de page, les limites, le quota et le bridage du cgroup, et les processus enfants avec les interpréteurs Python parmi eux marqués.
+- **Process** : la mémoire détaillée autant que la plateforme le permet, le CPU, les défauts de page, les E/S, les changements de contexte, les limites, le quota, le bridage et la pression du cgroup, et les processus enfants, les interpréteurs Python parmi eux étant signalés. Sélectionnez un enfant Python et appuyez sur Entrée pour l'inspecter, puis sur `b` pour revenir.
 - **Threads** : chaque thread avec son état, sa part de CPU, sa pile Python en direct et, sous Linux, l'appel système dans lequel il est bloqué.
-- **Tasks** : l'arbre des tâches asyncio, chaque tâche avec les frames de coroutine où elle est arrêtée.
+- **Tasks** : l'arbre des tâches asyncio, chaque tâche avec les frames de coroutine dans lesquelles elle est suspendue.
 - **GC** : le temps passé à collecter, le rythme des collectes, les objets suivis, un historique des collectes et les fonctions qui les ont déclenchées.
-- **Hotspots** et **Flame** : un profileur par échantillonnage en arrière-plan avec les modes CPU, wall, GIL, exception et tâches asyncio, affiché en tableau ou en graphe en flammes.
-- **IPC** : les descripteurs ouverts, les tubes et qui tient leur autre extrémité, les sockets, la mémoire partagée et les verrous de fichier, pour le processus qui se bloque.
-- `sgrud dump` affiche la même chose en texte ou en JSON, `sgrud profile` échantillonne pendant un moment et écrit n'importe quel format Tachyon, et `sgrud probe` demande à la cible ce que la mémoire seule ne peut pas montrer. `--web` sert l'interface dans un navigateur.
-- Une classe `Monitor` qui renvoie de simples dataclasses, de sorte que tout cela est disponible en bibliothèque.
+- **Hotspots** et **Flame** : un profileur par échantillonnage en arrière-plan avec les modes CPU, wall, GIL, exception et tâches asyncio, présenté sous forme de tableau ou de flame graph, en cumul ou sur les 30 dernières secondes / 5 dernières minutes.
+- **IPC** : les descripteurs ouverts, les pipes et qui en tient l'autre extrémité, les sockets, la mémoire partagée et les verrous de fichiers, pour le processus qui se bloque.
+- `sgrud diagnose` observe la cible quelques secondes et signale ce qui ressort : une boucle d'événements asyncio bloquée, des threads figés ou en interblocage, la contention du GIL, le temps passé dans le GC, une mémoire proche de sa limite, le manque de CPU, des descripteurs qui s'épuisent. `sgrud watch` enregistre un instantané, les constats et un flame graph chaque fois qu'une condition comme `rss > 2G` ou `cpu > 90 for 10s` est vraie.
+- `sgrud ps` liste les processus Python que sgrud peut inspecter, et une cible peut être désignée par une partie de sa ligne de commande au lieu d'un pid.
+- `sgrud dump` affiche la même chose en texte ou en JSON, `sgrud profile` échantillonne pendant un moment et écrit n'importe quel format Tachyon, et `sgrud probe` demande à la cible ce que la mémoire seule ne montre pas, tracemalloc et la croissance par type compris. `--web` sert l'interface à un navigateur, protégée par un jeton d'accès propre à chaque exécution.
+- Une classe `Monitor` qui renvoie de simples dataclasses, si bien que tout est utilisable comme bibliothèque.
 
 ## Installation
 
@@ -35,17 +37,21 @@ La mémoire, le CPU et les noms de threads fonctionnent pour tout processus qui 
 ## Utilisation
 
 ```
+sgrud                               liste les processus Python que sgrud peut inspecter
 sgrud PID                           interface interactive dans le terminal
+sgrud myapp                         la même, pour l'unique processus Python dont la ligne de commande contient "myapp"
 sgrud run -- python app.py          lance la cible comme processus enfant et l'inspecte
-sgrud PID --web                     la même interface servie dans un navigateur
+sgrud PID --web                     la même interface servie à un navigateur
 
+sgrud diagnose PID                  observe 5 s et signale ce qui ressort
+sgrud watch PID --when 'rss > 2G'   enregistre des preuves chaque fois que la condition est vraie
 sgrud dump PID                      un instantané texte, --json pour du JSON
-sgrud profile PID -d 30 --mode gil  échantillonne le détenteur du GIL pendant 30 s, affiche les fonctions les plus chaudes
-sgrud profile PID -o out.html       écrit un flame graph à la place
-sgrud probe PID                     exécute un script dans la cible : seuils du gc, allocateur, threads
+sgrud profile PID -d 30 --mode gil  échantillonne le détenteur du GIL 30 s, affiche les fonctions les plus chaudes
+sgrud profile PID -o out.html       écrit plutôt un flame graph
+sgrud probe PID --diff 30           exécute un script dans la cible deux fois et montre quels types ont grossi
 ```
 
-`examples/demo_app.py` met quelque chose sur chaque onglet. Lancez-le et pointez sgrud sur le pid qu'il affiche.
+`examples/demo_app.py` met quelque chose dans chaque onglet. Lancez-le et pointez sgrud dessus : `sgrud demo_app`.
 
 Depuis Python :
 
@@ -59,7 +65,7 @@ with Monitor.attach(pid) as m:  # or Monitor.spawn(["python", "app.py"])
         print(t.tid, t.name, t.status.describe(), t.frames[:1])
 ```
 
-La [référence](../reference.md) couvre chaque commande et option, les modes d'échantillonnage et les formats de sortie, les touches et onglets de la TUI, la bibliothèque, ce que chaque plateforme rapporte et comment obtenir les permissions.
+La [référence](../reference.md) couvre chaque commande, option et code de sortie, les règles de diagnostic et les conditions de watch, les modes d'échantillonnage et les formats de sortie, les touches et onglets de la TUI, la bibliothèque, ce que chaque plateforme rapporte et comment obtenir les permissions.
 
 ## Développement
 
