@@ -11,6 +11,8 @@ Quick start::
             print(t.tid, t.name, t.status.describe(), t.frames[:1])
 """
 
+from .diagnose import Finding
+from .discover import PythonProcess, find_pythons
 from .errors import AttachError, NotSupported, ProcessExited, SgrudError
 from .export import Recorder
 from .models import (
@@ -39,13 +41,19 @@ from .monitor import Monitor
 from .probe import ProbeResult, TypeCount, TypeGrowth, diff_types
 from .profile import HotspotRow, Hotspots, LineRow
 from .sampler import Sampler
+from .watch import Condition, parse_condition, run_watch
+
+# The diagnose() function stays in sgrud.diagnose: bound here under the
+# same name it would hide the submodule.
 
 __all__ = [
     "AttachError",
     "Awaiter",
     "Cgroup",
     "ChildProcess",
+    "Condition",
     "FileLock",
+    "Finding",
     "Frame",
     "GCCollection",
     "GCGeneration",
@@ -63,6 +71,7 @@ __all__ = [
     "ProbeResult",
     "Process",
     "ProcessExited",
+    "PythonProcess",
     "Recorder",
     "Sampler",
     "SgrudError",
@@ -75,4 +84,7 @@ __all__ = [
     "TypeCount",
     "TypeGrowth",
     "diff_types",
+    "find_pythons",
+    "parse_condition",
+    "run_watch",
 ]
