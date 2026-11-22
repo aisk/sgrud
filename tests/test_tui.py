@@ -1,4 +1,6 @@
 import asyncio
+import time
+from collections.abc import Callable
 from typing import cast
 
 import pytest
@@ -6,9 +8,18 @@ from textual.widgets import DataTable, Select, Static, TabbedContent, Tabs, Tree
 
 from sgrud import Monitor
 from sgrud.osproc import HAS_THREAD_STATS
-from sgrud.tui import SgrudApp, StackPanel, Summary
+from sgrud.tui import KeyedTable, SgrudApp, StackPanel, Summary
 
 pytestmark = pytest.mark.asyncio
+
+
+async def wait_for(pilot, predicate: Callable[[], object], timeout: float = 10.0) -> None:
+    """Let the app run until ``predicate`` holds: snapshots arrive from a worker thread."""
+    deadline = time.monotonic() + timeout
+    while not predicate():
+        if time.monotonic() > deadline:
+            raise AssertionError("timed out waiting for the app")
+        await pilot.pause(0.05)
 
 
 async def test_tui_renders_snapshot(monitor):
@@ -66,7 +77,8 @@ async def test_tui_renders_snapshot(monitor):
         await pilot.press("q")
 
 
-def _fake_snapshot(threads, pid=42):
+def fake_snapshot(threads=((42, "main"),), pid=42, **fields):
+    """A snapshot with the given ``(tid, name)`` threads, other fields as given."""
     from sgrud.models import Frame, Memory, Process, Snapshot, Thread, ThreadStatus
 
     proc = Process(
@@ -95,22 +107,37 @@ def _fake_snapshot(threads, pid=42):
         )
         for tid, name in threads
     )
-    return Snapshot(timestamp=0, process=proc, threads=ts)
+    return Snapshot(timestamp=0, process=proc, threads=ts, **fields)
 
 
-class _NoMonitor:
-    """Stands in for a Monitor when the test drives apply_snapshot itself."""
+_fake_snapshot = fake_snapshot
+
+
+class NoMonitor:
+    """Stands in for a Monitor when the test drives apply_snapshot itself.
+
+    Its first snapshot reports the target gone, which stops the refresh
+    timer, so nothing but the test feeds the app.
+    """
 
     pid = 42
     limited = None
+    captures_output = False
+    options: dict = {}
 
     def snapshot(self, **kw):
         from sgrud import ProcessExited
 
         raise ProcessExited(42)
 
-    def close(self):
+    def close(self, **kw):
         pass
+
+
+async def start_fake(app, pilot) -> None:
+    """Wait for the fake monitor's exit, then clear it so the test drives the app."""
+    await wait_for(pilot, lambda: app.exited is not None)
+    app.exited = None
 
 
 async def test_tui_ipc_tab(monitor):
@@ -136,10 +163,10 @@ async def test_tui_ipc_tab(monitor):
 
 
 async def test_tui_marks_vanished_thread_stale():
-    app = SgrudApp(cast(Monitor, _NoMonitor()), interval=60)
+    app = SgrudApp(cast(Monitor, NoMonitor()), interval=60)
     async with app.run_test(size=(100, 30)) as pilot:
         # The first refresh hits ProcessExited; reset so we can drive it by hand.
-        app.exited = None
+        await start_fake(app, pilot)
         app.apply_snapshot(_fake_snapshot([(42, "main"), (43, "worker")]))
         await pilot.pause()
         app._selected_tid = 43
@@ -330,10 +357,13 @@ async def test_inspect_child_and_return_after_child_exit():
             await pilot.press("4")
             # Windows venv launchers can occupy the first row. Select the
             # interpreter we found instead of assuming it is the first child.
-            table = app.query_one("#children-table", DataTable)
-            table.move_cursor(row=table.get_row_index(str(child.pid)))
+            table = app.query_one("#children-table", KeyedTable)
+            row = table.index_of(child.pid)
+            assert row is not None
+            table.move_cursor(row=row)
             await pilot.press("enter")
-            assert app.monitor.pid == child.pid
+            # Attaching runs in a worker thread.
+            await wait_for(pilot, lambda: app.monitor.pid == child.pid)
             assert app._parents == [root]
             assert app.snapshot is not None and app.snapshot.process.pid == child.pid
             assert app.sampler is not None and app.sampler.monitor is app.monitor
@@ -347,7 +377,8 @@ async def test_inspect_child_and_return_after_child_exit():
                 await pilot.pause(0.1)
             assert app.exited is not None
             await pilot.press("b")
-            assert app.monitor is root and not app._parents
+            await wait_for(pilot, lambda: app.monitor is root)
+            assert not app._parents
             assert app.exited is None and app.sampler.running
             assert app.snapshot.process.pid == root.pid
             assert root.child.poll() is None
@@ -361,6 +392,7 @@ async def test_failed_child_attach_keeps_current_target(monitor, monkeypatch):
 
     app = SgrudApp(monitor)
     async with app.run_test() as pilot:
+        await wait_for(pilot, lambda: app.snapshot is not None)
         app.paused = True
         assert app.snapshot is not None
         child = ChildProcess(999999, monitor.pid, "python", (), True, "sleeping", 0, 1, 0, 0, 0)
@@ -372,6 +404,7 @@ async def test_failed_child_attach_keeps_current_target(monitor, monkeypatch):
 
         monkeypatch.setattr(Monitor, "attach", fail)
         await pilot.press("4", "enter")
+        await wait_for(pilot, lambda: not app._switching)
         assert app.monitor is monitor
         assert app.sampler is old_sampler
         assert app.sampler is not None and app.sampler.running
@@ -394,6 +427,7 @@ async def test_recording_allows_windows_but_not_process_switches(monitor, tmp_pa
         assert app.hotspots.window == 30
         assert app.sampler.recorders[0] is recorder
         assert recorder.samples > before
+        await wait_for(pilot, lambda: app.snapshot is not None)
         app.paused = True
         assert app.snapshot is not None
         child = ChildProcess(999999, monitor.pid, "python", (), True, "sleeping", 0, 1, 0, 0, 0)
@@ -412,6 +446,7 @@ async def test_children_refresh_preserves_selected_pid(monitor):
 
     app = SgrudApp(monitor, sample_rate=0)
     async with app.run_test() as pilot:
+        await wait_for(pilot, lambda: app.snapshot is not None)
         app.paused = True
         assert app.snapshot is not None
         children = tuple(

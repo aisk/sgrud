@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import dataclasses
 import enum
+import types
+import typing
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -657,3 +659,72 @@ class Snapshot:
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Snapshot:
+        """Rebuild a snapshot from :meth:`to_dict` output, after a JSON round trip.
+
+        Lists become tuples again and the nested dataclasses and
+        :class:`ThreadStatus` flags are restored. Fields missing from
+        ``data`` take their defaults, so a snapshot recorded by an older
+        sgrud loads, and keys this version does not know are ignored, so
+        one recorded by a newer sgrud does too. A required field that is
+        missing or a value of the wrong shape raises :class:`ValueError`.
+        """
+        try:
+            return _from_value(cls, data)
+        except (KeyError, TypeError, AttributeError) as e:
+            raise ValueError(f"not a snapshot: {type(e).__name__}: {e}") from e
+
+
+_HINTS: dict[type, dict[str, Any]] = {}
+
+
+def _from_value(tp: Any, value: Any) -> Any:
+    """Convert a JSON value back into the type ``tp`` names, see :meth:`Snapshot.from_dict`."""
+    origin = typing.get_origin(tp)
+    if origin is types.UnionType or origin is typing.Union:
+        options = [a for a in typing.get_args(tp) if a is not type(None)]
+        if value is None:
+            if len(options) < len(typing.get_args(tp)):
+                return None
+            raise TypeError(f"{tp} is not optional")
+        # Every union in the model is ``X | None``.
+        return _from_value(options[0], value)
+    if origin is tuple:
+        args = typing.get_args(tp)
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(f"expected a list for {tp}, got {type(value).__name__}")
+        if len(args) == 2 and args[1] is Ellipsis:
+            return tuple(_from_value(args[0], v) for v in value)
+        if len(args) != len(value):
+            raise TypeError(f"expected {len(args)} items for {tp}, got {len(value)}")
+        return tuple(_from_value(a, v) for a, v in zip(args, value, strict=True))
+    if origin is dict:
+        key_type, value_type = typing.get_args(tp)
+        if not isinstance(value, dict):
+            raise TypeError(f"expected an object for {tp}, got {type(value).__name__}")
+        return {_from_value(key_type, k): _from_value(value_type, v) for k, v in value.items()}
+    if isinstance(tp, type) and dataclasses.is_dataclass(tp):
+        if not isinstance(value, dict):
+            raise TypeError(f"expected an object for {tp.__name__}, got {type(value).__name__}")
+        hints = _HINTS.get(tp)
+        if hints is None:
+            hints = _HINTS[tp] = typing.get_type_hints(tp)
+        kwargs = {
+            f.name: _from_value(hints[f.name], value[f.name])
+            for f in dataclasses.fields(tp)
+            if f.init and f.name in value
+        }
+        return tp(**kwargs)
+    if isinstance(tp, type) and issubclass(tp, enum.Enum):
+        return tp(value)
+    if tp is float:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError(f"expected a number, got {type(value).__name__}")
+        return float(value)
+    if tp is int or tp is str or tp is bool:
+        if not isinstance(value, tp) or (tp is int and isinstance(value, bool)):
+            raise TypeError(f"expected {tp.__name__}, got {type(value).__name__}")
+        return value
+    return value
