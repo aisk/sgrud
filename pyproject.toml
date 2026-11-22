@@ -6,15 +6,42 @@ readme = "README.md"
 requires-python = ">=3.15"
 license = "MIT"
 license-files = ["LICENSE"]
+keywords = [
+    "cpython",
+    "debugger",
+    "profiler",
+    "sampling",
+    "asyncio",
+    "monitoring",
+    "tui",
+    "textual",
+]
 classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
     "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.15",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "Topic :: Software Development :: Debuggers",
+    "Topic :: System :: Monitoring",
+    "Typing :: Typed",
 ]
 dependencies = [
     "psutil>=7.2.2",
     "textual>=8.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/aisk/sgrud"
+Repository = "https://github.com/aisk/sgrud"
+Issues = "https://github.com/aisk/sgrud/issues"
+Changelog = "https://github.com/aisk/sgrud/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 web = ["textual-serve>=1.1"]
