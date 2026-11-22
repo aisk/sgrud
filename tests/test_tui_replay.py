@@ -141,7 +141,9 @@ async def test_replay_plays_and_steps(tmp_path):
 
 @pytest.mark.asyncio
 async def test_replay_of_live_recording(tmp_path, monitor):
-    snaps = [monitor.snapshot() for _ in range(3)]
+    # Taken back to back, so spread out: playback follows the recorded gaps
+    # and would otherwise be past the first snapshot before the first check.
+    snaps = [replace(monitor.snapshot(), timestamp=1000.0 + 60 * i) for i in range(3)]
     path = _recording(tmp_path, snaps)
     app = ReplayApp(load_recording(path), speed=0.125)
     async with app.run_test(size=(140, 40)) as pilot:
