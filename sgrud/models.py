@@ -84,6 +84,21 @@ class Thread:
     #: The system call the thread is blocked in, ``None`` when it is
     #: running, not in one, or the platform does not say (Linux only).
     syscall: Syscall | None = None
+    #: Seconds the thread has spent runnable but waiting for a CPU, from
+    #: ``/proc/<pid>/task/<tid>/schedstat``. ``None`` where the kernel does
+    #: not keep scheduler statistics or the platform is not Linux.
+    sched_wait: float | None = None
+    #: Share of wall time since the previous snapshot the thread spent
+    #: runnable but waiting for a CPU, in percent, ``None`` for the first
+    #: snapshot or without :attr:`sched_wait`. Next to :attr:`cpu_percent`
+    #: this tells a thread that is idle from one that is starved.
+    sched_wait_percent: float | None = None
+    #: Times the scheduler put the thread on a CPU, from the same file,
+    #: -1 when unknown. Every one of them follows a context switch.
+    timeslices: int = -1
+    #: Timeslices per second since the previous snapshot, ``None`` for the
+    #: first snapshot or without :attr:`timeslices`.
+    timeslice_rate: float | None = None
 
     @property
     def is_main(self) -> bool:
@@ -146,8 +161,8 @@ class GCCollection:
     """One garbage collection of a generation.
 
     ``collected``, ``uncollectable`` and ``candidates`` are -1 and
-    ``duration`` is NaN when the previous collection of the generation was
-    never observed, since the target only keeps cumulative counters.
+    ``duration`` is ``None`` when the previous collection of the generation
+    was never observed, since the target only keeps cumulative counters.
     """
 
     generation: int
@@ -157,14 +172,16 @@ class GCCollection:
     #: Raw ``time.perf_counter_ns()`` readings on the target's clock.
     started_at: int
     stopped_at: int
-    duration: float
+    #: Seconds the collection took, ``None`` when unknown.
+    duration: float | None
     collected: int
     uncollectable: int
     candidates: int
     #: Objects tracked by the GC when the collection started.
     heap_size: int
-    #: Seconds between the end of the collection and the snapshot.
-    age: float = float("nan")
+    #: Seconds between the end of the collection and the snapshot, ``None``
+    #: when the snapshot's clock reading was not given.
+    age: float | None = None
 
     @property
     def survivors(self) -> int:
@@ -176,6 +193,13 @@ class GCCollection:
 
 @dataclass(frozen=True, slots=True)
 class GCGeneration:
+    """One generation of one interpreter's garbage collector.
+
+    Every interpreter of the process, sub-interpreters included, has a
+    collector of its own, so a snapshot holds the generations of each
+    interpreter that has collected, see :attr:`interpreter_id`.
+    """
+
     generation: int
     collections: int
     collected: int
@@ -192,6 +216,8 @@ class GCGeneration:
     #: Most recent first. A monitor accumulates this across snapshots, so
     #: it can reach back further than the target's own history ring.
     history: tuple[GCCollection, ...] = ()
+    #: The interpreter whose collector this is, 0 for the main interpreter.
+    interpreter_id: int = 0
 
     @property
     def mean_duration(self) -> float:
@@ -251,6 +277,28 @@ class MemoryLimits:
 
 
 @dataclass(frozen=True, slots=True)
+class Pressure:
+    """Pressure stall information for one resource, from a cgroup v2 ``*.pressure`` file.
+
+    ``some`` is the share of wall time in which at least one task of the
+    cgroup was stalled waiting for the resource, ``full`` the share in
+    which all of its non-idle tasks were. The averages are percentages
+    over the last 10, 60 and 300 seconds as the kernel keeps them, the
+    totals cumulative stall seconds. ``full`` is ``None`` where the file
+    has no such line (``cpu.pressure`` before Linux 5.13).
+    """
+
+    some_avg10: float
+    some_avg60: float
+    some_avg300: float
+    some_total: float
+    full_avg10: float | None = None
+    full_avg60: float | None = None
+    full_avg300: float | None = None
+    full_total: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class Cgroup:
     """The control group the process runs in, as the kernel reports it.
 
@@ -291,12 +339,43 @@ class Cgroup:
     #: is the ceiling ``threading.Thread.start`` runs into.
     pids_max: int = 0
     pids_current: int = 0
+    #: Pressure stall information from ``cpu.pressure``,
+    #: ``memory.pressure`` and ``io.pressure`` (cgroup v2), ``None`` where
+    #: the kernel does not provide it. CPU ``some`` pressure is the share
+    #: of time tasks were runnable but had no CPU to run on, which is what
+    #: a container starved by its quota or its neighbours shows.
+    cpu_pressure: Pressure | None = None
+    memory_pressure: Pressure | None = None
+    io_pressure: Pressure | None = None
 
     @property
     def memory_percent(self) -> float | None:
         if self.memory_limit <= 0:
             return None
         return 100.0 * self.memory_usage / self.memory_limit
+
+
+@dataclass(frozen=True, slots=True)
+class IOCounters:
+    """The process's I/O since it started, from psutil's ``io_counters()``.
+
+    What counts differs by platform. Linux counts the bytes that reached
+    the storage layer (page cache hits and pipes do not count) and the
+    ``read``/``write`` style system calls of any kind. Windows counts the
+    bytes and operations of every read and write, files, pipes and
+    sockets alike. macOS reports none of it.
+    """
+
+    read_bytes: int
+    write_bytes: int
+    #: Read and write calls.
+    read_count: int
+    write_count: int
+    #: Per-second rates since the previous snapshot, ``None`` for the first.
+    read_rate: float | None = None
+    write_rate: float | None = None
+    read_count_rate: float | None = None
+    write_count_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -330,6 +409,29 @@ class Process:
     #: ``os.process_cpu_count()`` reports inside the target. 0 where the
     #: platform does not say.
     cpus_allowed: int = 0
+    #: Bytes and calls read and written, ``None`` where the platform does
+    #: not report them (macOS) or denies them.
+    io: IOCounters | None = None
+    #: Context switches of all threads since the process started, -1 where
+    #: unknown. Windows and macOS count them for the whole process. Linux
+    #: keeps them per thread, and this is the sum of the threads'
+    #: :attr:`Thread.timeslices`, so threads that exited no longer count.
+    #: No platform splits the whole process's switches cheaply into
+    #: voluntary (blocking) and involuntary (preempted) ones; on Linux
+    #: :attr:`sched_wait_percent` is the better sign of preemption.
+    ctx_switches: int = -1
+    #: Switches per second since the previous snapshot, ``None`` for the
+    #: first. On Linux summed over the threads seen in both snapshots.
+    ctx_switch_rate: float | None = None
+    #: Seconds the threads seen in this snapshot spent runnable but waiting
+    #: for a CPU, summed over them (Linux, see :attr:`Thread.sched_wait`).
+    #: ``None`` where unknown.
+    sched_wait: float | None = None
+    #: Runnable-but-waiting time since the previous snapshot in percent of
+    #: wall time, summed over the threads seen in both, so like
+    #: :attr:`cpu_percent` it can exceed 100 with several threads.
+    #: ``None`` for the first snapshot or where unknown.
+    sched_wait_percent: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -485,6 +587,10 @@ class Snapshot:
     process: Process
     threads: tuple[Thread, ...] = ()
     tasks: tuple[Task, ...] = ()
+    #: The generations of every interpreter's collector, ordered by
+    #: interpreter, then generation. The main interpreter's three come
+    #: first and are always there when GC was collected, so ``gc[0]`` is
+    #: its young generation.
     gc: tuple[GCGeneration, ...] = ()
     #: Every descendant of the target, parents before children.
     children: tuple[ChildProcess, ...] = ()
@@ -514,15 +620,30 @@ class Snapshot:
 
     @property
     def gc_time_share(self) -> float | None:
-        """Fraction of wall time spent in the GC since the previous snapshot."""
+        """Fraction of wall time spent in the GC since the previous snapshot.
+
+        Summed over generations and interpreters. Sub-interpreters with a
+        GIL of their own collect in parallel with the main interpreter, so
+        like a CPU percentage the sum can exceed 1. See
+        :meth:`gc_generations` for one interpreter's figures.
+        """
         shares = [g.time_share for g in self.gc if g.time_share is not None]
         return sum(shares) if shares else None
 
     @property
     def gc_rate(self) -> float | None:
-        """Collections per second, all generations, since the previous snapshot."""
+        """Collections per second since the previous snapshot, all generations and interpreters."""
         rates = [g.rate for g in self.gc if g.rate is not None]
         return sum(rates) if rates else None
+
+    @property
+    def gc_interpreters(self) -> tuple[int, ...]:
+        """The ids of the interpreters :attr:`gc` has generations for, main first."""
+        return tuple(sorted({g.interpreter_id for g in self.gc}))
+
+    def gc_generations(self, interpreter_id: int = 0) -> tuple[GCGeneration, ...]:
+        """The generations of one interpreter's collector, youngest first."""
+        return tuple(g for g in self.gc if g.interpreter_id == interpreter_id)
 
     def task_children(self) -> dict[int | None, list[Task]]:
         """Map parent task id (``None`` for roots) to its child tasks."""

@@ -103,7 +103,7 @@ def test_build_gc_from_ring_records_with_cumulative_counters():
         _gc_item(2, 8, collected=80, duration=0.8, ts=80),
         _gc_item(2, 7, collected=70, duration=0.7, ts=70),
     ]
-    gens = build_gc(raw, now_ns=41, rates={0: (2.0, 0.01)})
+    gens = build_gc(raw, now_ns=41, rates={(0, 0): (2.0, 0.01)})
     assert [g.generation for g in gens] == [0, 1, 2]
 
     g0 = gens[0]
@@ -116,7 +116,7 @@ def test_build_gc_from_ring_records_with_cumulative_counters():
     assert [c.collected for c in g0.history] == [15, 5, 10]
     assert [c.candidates for c in g0.history] == [100, 100, 100]
     assert [c.survivors for c in g0.history] == [85, 95, 90]
-    assert all(math.isclose(c.duration, 0.1) for c in g0.history)
+    assert [c.duration for c in g0.history] == pytest.approx([0.1, 0.1, 0.1])
     assert [c.age for c in g0.history] == pytest.approx([10e-9, 20e-9, 30e-9])
 
     assert gens[1].collections == 0 and gens[1].history == ()
@@ -128,8 +128,8 @@ def test_build_gc_from_ring_records_with_cumulative_counters():
     # Oldest surviving entry has no predecessor, so its deltas are unknown.
     assert g2.history[1].collected == -1
     assert g2.history[1].survivors == -1
-    assert math.isnan(g2.history[1].duration)
-    assert math.isnan(build_gc(raw)[0].history[0].age)
+    assert g2.history[1].duration is None
+    assert build_gc(raw)[0].history[0].age is None
 
 
 def test_gc_tracker_accumulates_history_and_rates():

@@ -22,9 +22,11 @@ from .models import (
     Frame,
     GCCollection,
     GCGeneration,
+    IOCounters,
     Memory,
     MemoryLimits,
     OpenFile,
+    Pressure,
     Process,
     SharedMapping,
     Snapshot,
@@ -34,7 +36,8 @@ from .models import (
     ThreadStatus,
 )
 from .monitor import Monitor
-from .profile import Hotspots
+from .probe import ProbeResult, TypeCount, TypeGrowth, diff_types
+from .profile import HotspotRow, Hotspots, LineRow
 from .sampler import Sampler
 
 __all__ = [
@@ -46,13 +49,18 @@ __all__ = [
     "Frame",
     "GCCollection",
     "GCGeneration",
+    "HotspotRow",
     "Hotspots",
+    "IOCounters",
     "IPC",
+    "LineRow",
     "Memory",
     "MemoryLimits",
     "Monitor",
     "NotSupported",
     "OpenFile",
+    "Pressure",
+    "ProbeResult",
     "Process",
     "ProcessExited",
     "Recorder",
@@ -64,4 +72,7 @@ __all__ = [
     "Task",
     "Thread",
     "ThreadStatus",
+    "TypeCount",
+    "TypeGrowth",
+    "diff_types",
 ]

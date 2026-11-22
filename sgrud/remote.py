@@ -382,7 +382,11 @@ class RemoteInspector:
             return {}
 
     def gc_records(self) -> tuple[GCRecord, ...]:
-        """The raw contents of the target's GC history rings, empty slots dropped."""
+        """The raw contents of the target's GC history rings, empty slots dropped.
+
+        Every interpreter keeps rings of its own, and all of them are read,
+        so the records of sub-interpreters are among the main interpreter's.
+        """
         if self._gc_monitor is None:
             if self._gc_error is not None:
                 text, failed_at = self._gc_error
@@ -396,7 +400,8 @@ class RemoteInspector:
                 raise self._guard(e) from e
             self._gc_error = None
         try:
-            raw = self._gc_monitor.get_gc_stats()
+            # The default is the main interpreter only.
+            raw = self._gc_monitor.get_gc_stats(all_interpreters=True)
         except Exception as e:
             raise self._guard(e) from e
         return tuple(
@@ -449,12 +454,15 @@ class GCRecord:
 
 NUM_GENERATIONS = 3
 
+#: Identifies one generation of one interpreter: ``(interpreter_id, generation)``.
+GenerationKey = tuple[int, int]
+
 
 def build_gc(
     records: Iterable[GCRecord],
     *,
     now_ns: int | None = None,
-    rates: Mapping[int, tuple[float | None, float | None]] | None = None,
+    rates: Mapping[GenerationKey, tuple[float | None, float | None]] | None = None,
 ) -> tuple[GCGeneration, ...]:
     """Turn ring records into per-generation totals and a history of deltas.
 
@@ -465,15 +473,27 @@ def build_gc(
     that collection's figures unknown. The first collection of a
     generation needs no predecessor.
 
+    Every interpreter has a collector of its own, so records are grouped
+    by interpreter, then generation. The main interpreter (0) always gets
+    its three generations, collected or not; another interpreter gets
+    them once it has collected at all, since the target reports nothing
+    for it before that. The result is ordered by interpreter, then
+    generation.
+
     ``now_ns`` is a ``time.perf_counter_ns()`` reading used to fill in each
-    collection's ``age``. ``rates`` maps generation to ``(rate, time_share)``.
+    collection's ``age``. ``rates`` maps ``(interpreter_id, generation)``
+    to ``(rate, time_share)``.
     """
-    by_gen: dict[int, dict[int, GCRecord]] = {g: {} for g in range(NUM_GENERATIONS)}
+    slots_of: dict[GenerationKey, dict[int, GCRecord]] = {
+        (0, g): {} for g in range(NUM_GENERATIONS)
+    }
     for r in records:
-        by_gen.setdefault(r.generation, {})[r.index] = r
+        for g in range(NUM_GENERATIONS):
+            slots_of.setdefault((r.interpreter_id, g), {})
+        slots_of.setdefault((r.interpreter_id, r.generation), {})[r.index] = r
     gens: list[GCGeneration] = []
-    for gen, slots in sorted(by_gen.items()):
-        rate, share = (rates or {}).get(gen, (None, None))
+    for (interp, gen), slots in sorted(slots_of.items()):
+        rate, share = (rates or {}).get((interp, gen), (None, None))
         if not slots:
             gens.append(
                 GCGeneration(
@@ -485,6 +505,7 @@ def build_gc(
                     heap_size=0,
                     rate=rate,
                     time_share=share,
+                    interpreter_id=interp,
                 )
             )
             continue
@@ -499,16 +520,16 @@ def build_gc(
             history.append(
                 GCCollection(
                     generation=gen,
-                    interpreter_id=cur.interpreter_id,
+                    interpreter_id=interp,
                     index=index,
                     started_at=cur.started_at,
                     stopped_at=cur.stopped_at,
-                    duration=cur.duration - base.duration if base else float("nan"),
+                    duration=cur.duration - base.duration if base else None,
                     collected=cur.collected - base.collected if base else -1,
                     uncollectable=cur.uncollectable - base.uncollectable if base else -1,
                     candidates=cur.candidates - base.candidates if base else -1,
                     heap_size=cur.heap_size,
-                    age=(now_ns - cur.stopped_at) / 1e9 if now_ns is not None else float("nan"),
+                    age=(now_ns - cur.stopped_at) / 1e9 if now_ns is not None else None,
                 )
             )
         latest = slots[max(slots)]
@@ -523,6 +544,7 @@ def build_gc(
                 rate=rate,
                 time_share=share,
                 history=tuple(history),
+                interpreter_id=interp,
             )
         )
     return tuple(gens)

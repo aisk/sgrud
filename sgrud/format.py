@@ -4,10 +4,26 @@ from __future__ import annotations
 
 import math
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING
 
-from .models import IPC, Cgroup, ChildProcess, Frame, OpenFile, Process, Snapshot, Task, Thread
-from .probe import ProbeResult
+from .models import (
+    IPC,
+    Cgroup,
+    ChildProcess,
+    Frame,
+    OpenFile,
+    Pressure,
+    Process,
+    Snapshot,
+    Task,
+    Thread,
+)
+from .probe import ProbeResult, TypeGrowth
+
+if TYPE_CHECKING:
+    # sgrud.profile imports this module.
+    from .profile import LineRow
 
 
 def human_bytes(n: int) -> str:
@@ -19,8 +35,9 @@ def human_bytes(n: int) -> str:
     return f"{value:.1f} TiB"
 
 
-def human_duration(seconds: float) -> str:
-    if math.isnan(seconds):
+def human_duration(seconds: float | None) -> str:
+    """``250.0ms``, ``1m30s``, or ``?`` for an unknown (``None`` or NaN) duration."""
+    if seconds is None or math.isnan(seconds):
         return "?"
     if seconds < 1e-3:
         return f"{seconds * 1e6:.0f}µs"
@@ -61,6 +78,8 @@ def format_thread(t: Thread, *, frames: bool = True, max_frames: int | None = No
         f"[{t.tid}] {t.name:<16} {t.status.describe():<12} state={t.state} "
         f"cpu={percent(t.cpu_percent)}%  utime={t.user_time:.2f}s stime={t.system_time:.2f}s"
     )
+    if t.sched_wait_percent is not None:
+        head += f" wait={t.sched_wait_percent:.1f}%"
     if t.syscall is not None:
         head += f"  in {t.syscall.describe()}"
     lines = [head]
@@ -191,12 +210,80 @@ def cgroup_cells(cg: Cgroup) -> list[tuple[str, str]]:
     return cells
 
 
-def format_memory(p: Process) -> list[str]:
+def human_bytes_rate(value: float | None) -> str:
+    return "-" if value is None else f"{human_bytes(round(value))}/s"
+
+
+def activity_rows(p: Process) -> list[tuple[str, list[tuple[str, str]]]]:
+    """Labelled groups of the process's I/O, context switches, CPU wait and pressure.
+
+    The same shape as :func:`memory_rows`, leaving out what the platform
+    lacks: I/O is missing on macOS, CPU wait and pressure are Linux only.
+    """
+    rows: list[tuple[str, list[tuple[str, str]]]] = []
+    if p.io is not None:
+        io = p.io
+        rows.append(
+            (
+                "io",
+                [
+                    ("read", human_bytes_rate(io.read_rate)),
+                    ("write", human_bytes_rate(io.write_rate)),
+                    ("read calls", human_rate(io.read_count_rate)),
+                    ("write calls", human_rate(io.write_count_rate)),
+                    ("total read", human_bytes(io.read_bytes)),
+                    ("written", human_bytes(io.write_bytes)),
+                ],
+            )
+        )
+    if p.ctx_switches >= 0:
+        rows.append(
+            (
+                "switches",
+                [("", human_rate(p.ctx_switch_rate)), ("total", human_count(p.ctx_switches))],
+            )
+        )
+    if p.sched_wait is not None:
+        wait = "-" if p.sched_wait_percent is None else f"{p.sched_wait_percent:.1f}%"
+        rows.append(("cpu wait", [("", wait), ("total", human_duration(p.sched_wait))]))
+    cg = p.cgroup
+    pressure = [
+        (name, pressure_text(value))
+        for name, value in (
+            ("cpu", cg.cpu_pressure),
+            ("memory", cg.memory_pressure),
+            ("io", cg.io_pressure),
+        )
+        if value is not None
+    ]
+    if pressure:
+        rows.append(("pressure", pressure))
+    return rows
+
+
+def pressure_text(pressure: Pressure) -> str:
+    """``some 1.2% full 0.0%``: the 10 second averages of a PSI file."""
+    text = f"some {pressure.some_avg10:.1f}%"
+    if pressure.full_avg10 is not None:
+        text += f" full {pressure.full_avg10:.1f}%"
+    return text
+
+
+def _format_groups(rows: Iterable[tuple[str, list[tuple[str, str]]]]) -> list[str]:
     lines = []
-    for label, pairs in memory_rows(p):
+    for label, pairs in rows:
         parts = [f"{name} {value}".strip() for name, value in pairs]
         lines.append(f"{label}={parts[0]}" + "".join(f"  {part}" for part in parts[1:]))
     return lines
+
+
+def format_memory(p: Process) -> list[str]:
+    return _format_groups(memory_rows(p))
+
+
+def format_activity(p: Process) -> list[str]:
+    """The lines of :func:`activity_rows`."""
+    return _format_groups(activity_rows(p))
 
 
 def format_gc(snap: Snapshot) -> list[str]:
@@ -207,8 +294,13 @@ def format_gc(snap: Snapshot) -> list[str]:
     for t in snap.collecting:
         lines.append(f"collecting now in thread {t.tid} {t.name}".rstrip())
     for g in snap.gc:
+        # The main interpreter's generations keep their short names; a
+        # sub-interpreter's are prefixed with its id.
+        name = f"gen{g.generation}"
+        if g.interpreter_id:
+            name = f"interp {g.interpreter_id} {name}"
         line = (
-            f"gen{g.generation}: {g.collections} collections, {g.collected} collected, "
+            f"{name}: {g.collections} collections, {g.collected} collected, "
             f"{g.uncollectable} uncollectable, total {human_duration(g.total_duration)}, "
             f"mean {human_duration(g.mean_duration)}, heap {human_count(g.heap_size)}"
         )
@@ -216,7 +308,7 @@ def format_gc(snap: Snapshot) -> list[str]:
             line += f", {human_rate(g.rate)}, {g.time_share * 100:.2f}% of time"
         lines.append(line)
         for c in g.history[:3]:
-            ago = "" if math.isnan(c.age) else f"{human_duration(max(c.age, 0.0))} ago, "
+            ago = "" if c.age is None else f"{human_duration(max(c.age, 0.0))} ago, "
             lines.append(
                 f"    #{c.index}: {ago}{human_duration(c.duration)} "
                 f"collected={human_count(c.collected)} survivors={human_count(c.survivors)} "
@@ -329,6 +421,7 @@ def format_snapshot(
         f"state={p.state} threads={p.num_threads} uptime={human_duration(p.uptime)} "
         f"cpu={percent(p.cpu_percent)}%  utime={p.user_time:.2f}s stime={p.system_time:.2f}s",
         *format_memory(p),
+        *format_activity(p),
     ]
     if threads:
         lines.append("")
@@ -387,17 +480,62 @@ def format_hotspots(
     return "\n".join(lines)
 
 
+def format_line_hotspots(
+    rows: Sequence[LineRow],
+    *,
+    samples: int,
+    rate: float | None = None,
+    mode: str = "cpu",
+    limit: int = 25,
+) -> str:
+    """Render line rows (see :meth:`sgrud.profile.Hotspots.line_rows`) as a table."""
+    head = f"hot lines ({mode}): {samples} samples"
+    if rate:
+        head += f" at {rate:.0f}/s"
+    lines = [head, f"{'self%':>6} {'self':>7}  line  function"]
+    for r in rows[:limit]:
+        lines.append(
+            f"{r.self_percent:6.1f} {r.self_samples:7d}  "
+            f"{short_path(r.filename)}:{r.lineno}  {r.funcname}"
+        )
+    if not rows:
+        lines.append("(no samples)")
+    return "\n".join(lines)
+
+
+def format_type_diff(diffs: Sequence[TypeGrowth], *, limit: int = 20) -> str:
+    """Render :func:`sgrud.probe.diff_types` as a table, growth first.
+
+    A ``?`` marks a count that is uncertain because the type was not in
+    one of the histograms, see :attr:`~sgrud.probe.TypeGrowth.uncertain`.
+    """
+    lines = [f"{'change':>12} {'before':>12} {'after':>12}  type"]
+    for g in diffs[:limit]:
+        mark = " ?" if g.uncertain else ""
+        before, after = human_count(g.before), human_count(g.after)
+        lines.append(f"{g.delta:>+12,} {before:>12} {after:>12}  {g.name}{mark}")
+    if not diffs:
+        lines.append("(no type changed)")
+    elif len(diffs) > limit:
+        lines.append(f"... {len(diffs) - limit} more types changed")
+    return "\n".join(lines)
+
+
 def format_probe(r: ProbeResult) -> str:
     """Render what :func:`sgrud.probe.probe` brought back."""
     thr = "/".join(str(n) for n in r.gc_threshold)
     cnt = "/".join(str(n) for n in r.gc_count)
+    if r.tracemalloc_tracing:
+        frames = r.tracemalloc_nframes
+        tracing = f"tracing, {frames} frame{'s' if frames != 1 else ''}"
+    else:
+        tracing = "stopped" if r.tracing else "off"
     lines = [
         f"probe of pid {r.pid}: {human_duration(r.elapsed)} in the target, "
         f"{human_duration(r.round_trip)} round trip",
         f"gc        threshold {thr}   count {cnt}   {'enabled' if r.gc_enabled else 'DISABLED'}"
         f"   frozen {human_count(r.gc_frozen)}   garbage {human_count(r.gc_garbage)}",
-        f"memory    allocated blocks {human_count(r.allocated_blocks)}   "
-        f"tracemalloc {'tracing' if r.tracing else 'off'}",
+        f"memory    allocated blocks {human_count(r.allocated_blocks)}   tracemalloc {tracing}",
         f"modules   {human_count(r.modules)}   switch interval {r.switch_interval * 1e3:g}ms   "
         f"cwd {r.cwd}",
         f"threads   {', '.join(r.thread_names)}",

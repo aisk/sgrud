@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import codecs
+import contextlib
+import itertools
+import os
 import subprocess
 import threading
 import time
+from collections import deque
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
+from typing import IO, TYPE_CHECKING, Any, Literal, cast
 
 from . import osproc
 from .errors import AttachError, ProcessExited, SgrudError
@@ -23,6 +29,7 @@ from .models import (
 )
 from .remote import (
     GCRecord,
+    GenerationKey,
     RawSample,
     RemoteInspector,
     access_hint,
@@ -32,8 +39,81 @@ from .remote import (
     unwinder_mode,
 )
 
+if TYPE_CHECKING:
+    from .probe import ProbeResult
+
 #: Collections kept per generation across snapshots.
 GC_HISTORY = 200
+#: What :meth:`Monitor.spawn` passes on to :class:`subprocess.Popen` for one
+#: standard stream: ``subprocess.DEVNULL``, ``PIPE``, ``STDOUT``, a
+#: descriptor, a file object, or None to inherit sgrud's.
+type Redirect = int | IO[Any] | None
+#: Lines of a spawned child's output kept by ``capture_output``.
+OUTPUT_LINES = 10_000
+#: A line is cut at this many characters, so output that never ends a
+#: line (a progress bar redrawn with ``\r``) cannot grow without bound.
+OUTPUT_LINE_LENGTH = 64 * 1024
+
+
+class _OutputBuffer:
+    """Drains a child's output pipe into a bounded list of lines.
+
+    A daemon thread reads the pipe as data arrives, so a chatty child
+    never blocks on a full pipe, and keeps the last ``limit`` lines,
+    decoded as UTF-8 (the encoding Python 3.15 children write to a pipe)
+    with undecodable bytes replaced. Lines are numbered from 0 in the
+    order they arrived; :meth:`lines` hands out the ones from a number
+    on, so a reader can poll for what is new.
+    """
+
+    def __init__(self, pipe: IO[bytes], limit: int = OUTPUT_LINES) -> None:
+        self._lock = threading.Lock()
+        self._lines: deque[str] = deque(maxlen=limit)
+        #: Number of the next line to arrive, so the first kept one is
+        #: ``_next - len(_lines)``.
+        self._next = 0
+        self._pipe = pipe
+        self._thread = threading.Thread(target=self._drain, name="sgrud-child-output", daemon=True)
+        self._thread.start()
+
+    def _append(self, line: str) -> None:
+        with self._lock:
+            self._lines.append(line)
+            self._next += 1
+
+    def _drain(self) -> None:
+        decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+        partial = ""
+        try:
+            # Unbuffered reads return whatever the child has written so far.
+            fd = self._pipe.fileno()
+            while chunk := os.read(fd, 65536):
+                text = partial + decoder.decode(chunk)
+                *complete, partial = text.split("\n")
+                for line in complete:
+                    self._append(line.removesuffix("\r"))
+                while len(partial) > OUTPUT_LINE_LENGTH:
+                    self._append(partial[:OUTPUT_LINE_LENGTH])
+                    partial = partial[OUTPUT_LINE_LENGTH:]
+        except OSError, ValueError:
+            pass  # the pipe was closed under us
+        finally:
+            partial += decoder.decode(b"", final=True)
+            if partial:
+                self._append(partial.removesuffix("\r"))
+            with contextlib.suppress(OSError):
+                self._pipe.close()
+
+    def lines(self, since: int = 0) -> tuple[int, list[str]]:
+        with self._lock:
+            first = self._next - len(self._lines)
+            skip = max(since - first, 0)
+            return self._next, list(itertools.islice(self._lines, skip, None))
+
+    @property
+    def draining(self) -> bool:
+        """Whether the pipe is still open, so more output may come."""
+        return self._thread.is_alive()
 
 
 @dataclass(slots=True)
@@ -63,6 +143,12 @@ def _cpu_percent(
     return (None if rate is None else rate * 100.0), sample
 
 
+def _sum_known(values: Iterable[float | None]) -> float | None:
+    """The sum of the values that are not ``None``, ``None`` when all are."""
+    known = [v for v in values if v is not None]
+    return sum(known) if known else None
+
+
 def _share(prev: _RateSample | None, values: tuple[float, ...]) -> float | None:
     """Percent the second counter grew relative to the first since ``prev``.
 
@@ -84,12 +170,18 @@ class _GCTracker:
     busy process has already overwritten most of them. Keeping every record
     seen gives a continuous history, and resolves the per-collection
     figures of records whose predecessor was read earlier.
+
+    Each interpreter has rings of its own, so records are kept per
+    ``(interpreter_id, generation)``. An interpreter that no longer
+    appears in a read has been destroyed (interpreter ids are never
+    reused), and what was kept for it is dropped, so a pool that keeps
+    creating sub-interpreters does not grow the tracker.
     """
 
     def __init__(self, limit: int = GC_HISTORY) -> None:
         self.limit = limit
-        self._records: dict[int, dict[int, GCRecord]] = {}
-        self._prev: dict[int, _RateSample] = {}
+        self._records: dict[GenerationKey, dict[int, GCRecord]] = {}
+        self._prev: dict[GenerationKey, _RateSample] = {}
 
     def reset_rates(self) -> None:
         self._prev.clear()
@@ -97,22 +189,29 @@ class _GCTracker:
     def update(
         self, records: Iterable[GCRecord], *, now: float, now_ns: int
     ) -> tuple[GCGeneration, ...]:
-        latest: dict[int, GCRecord] = {}
+        latest: dict[GenerationKey, GCRecord] = {}
         for r in records:
-            slots = self._records.setdefault(r.generation, {})
-            slots[r.index] = r
-            if r.generation not in latest or r.index > latest[r.generation].index:
-                latest[r.generation] = r
+            key = (r.interpreter_id, r.generation)
+            self._records.setdefault(key, {})[r.index] = r
+            if key not in latest or r.index > latest[key].index:
+                latest[key] = r
+        # Ring slots are never cleared, so a live interpreter that has
+        # collected is always in the read. The main one stays regardless.
+        alive = {interp for interp, _ in latest} | {0}
+        for key in [k for k in self._records if k[0] not in alive]:
+            del self._records[key]
+        for key in [k for k in self._prev if k[0] not in alive]:
+            del self._prev[key]
         for slots in self._records.values():
             if len(slots) > self.limit:
                 for index in sorted(slots)[: len(slots) - self.limit]:
                     del slots[index]
-        rates: dict[int, tuple[float | None, float | None]] = {}
-        for gen, r in latest.items():
+        rates: dict[GenerationKey, tuple[float | None, float | None]] = {}
+        for key, r in latest.items():
             sample = _RateSample(now, (float(r.index), r.duration))
-            rate, share = _rates(self._prev.get(gen), now, sample.values)
-            self._prev[gen] = sample
-            rates[gen] = (rate, share)
+            rate, share = _rates(self._prev.get(key), now, sample.values)
+            self._prev[key] = sample
+            rates[key] = (rate, share)
         # A generation with no collection yet is not among the records at
         # all, so it gets no sample and its rates stay unknown until the
         # second snapshot after its first collection.
@@ -159,6 +258,10 @@ class Monitor:
             cache_frames = not gc_markers
         self.pid = pid
         self._child = child
+        # Set by spawn(capture_output=True).
+        self._output: _OutputBuffer | None = None
+        # Set by close(), after which nothing reads the target any more.
+        self._closed = False
         # One unwinder per unwinder mode, created on demand. The unwinder
         # decides which threads a mode includes, so a mode is a property
         # of the unwinder rather than of a read.
@@ -183,6 +286,10 @@ class Monitor:
         self._child_python: dict[int, tuple[str, bool]] = {}
         self._faults: _RateSample | None = None
         self._throttle: _RateSample | None = None
+        self._io: _RateSample | None = None
+        self._switches: _RateSample | None = None
+        # (seconds waiting for a CPU, timeslices) per thread, see Thread.sched_wait.
+        self._thread_sched: dict[int, _RateSample] = {}
         self._gc = _GCTracker()
         try:
             self._stats = osproc.ProcessStats(pid)
@@ -249,6 +356,10 @@ class Monitor:
         argv: Sequence[str],
         *,
         settle: float = 0.2,
+        capture_output: bool = False,
+        stdin: Redirect = None,
+        stdout: Redirect = None,
+        stderr: Redirect = None,
         **options,
     ) -> Monitor:
         """Start ``argv`` as a child process and attach to it.
@@ -257,13 +368,34 @@ class Monitor:
         before the first attach attempt. If the child turns out to be a
         launcher (a Windows venv's ``python.exe``) its interpreter child
         is attached instead, while the launcher stays :attr:`child`.
+
+        By default the child shares sgrud's terminal. ``stdin``, ``stdout``
+        and ``stderr`` are passed to :class:`subprocess.Popen` as they are
+        to redirect it. ``capture_output`` instead keeps the child away
+        from the terminal altogether, which is what a full screen interface
+        needs: its stdin is ``/dev/null`` and its stdout and stderr go,
+        merged, to a pipe that a background thread drains into the last
+        :data:`OUTPUT_LINES` lines, see :meth:`output_lines`. It cannot be
+        combined with the three redirections. The remaining ``options`` go
+        to :meth:`attach`.
         """
+        if capture_output:
+            if stdin is not None or stdout is not None or stderr is not None:
+                raise ValueError("capture_output cannot be combined with stdin, stdout or stderr")
+            stdin, stdout, stderr = subprocess.DEVNULL, subprocess.PIPE, subprocess.STDOUT
+        # Only what was asked for, so the default is a plain Popen(argv).
+        given = dict(stdin=stdin, stdout=stdout, stderr=stderr)
+        redirects: dict[str, Any] = {k: v for k, v in given.items() if v is not None}
         try:
-            child = subprocess.Popen(list(argv))
+            # Bytes, since neither text nor an encoding is asked for.
+            child = cast("subprocess.Popen[bytes]", subprocess.Popen(list(argv), **redirects))
         except OSError as e:
             raise SgrudError(f"cannot start {argv[0]!r}: {e.strerror or e}") from e
+        # Drain from the start, or a child that writes a lot while sgrud
+        # attaches would block on a full pipe.
+        output = _OutputBuffer(child.stdout) if capture_output and child.stdout else None
         try:
-            return cls._attach_child(child, settle, options)
+            monitor = cls._attach_child(child, settle, options)
         except BaseException:
             # Whatever went wrong, including Ctrl-C, the child must not
             # outlive a monitor that never came to be.
@@ -271,6 +403,8 @@ class Monitor:
                 child.kill()
             child.wait()
             raise
+        monitor._output = output
+        return monitor
 
     @classmethod
     def _attach_child(cls, child: subprocess.Popen[bytes], settle: float, options: dict) -> Monitor:
@@ -305,16 +439,88 @@ class Monitor:
 
     @property
     def child(self) -> subprocess.Popen[bytes] | None:
+        """The process :meth:`spawn` started, None for an attached monitor."""
         return self._child
 
-    def close(self, *, kill_child: bool = True) -> None:
+    @property
+    def returncode(self) -> int | None:
+        """The exit status of :attr:`child`, None while it runs or without a child.
+
+        As :attr:`subprocess.Popen.returncode` has it: negative for a
+        child killed by a signal on POSIX.
+        """
+        return self._child.poll() if self._child is not None else None
+
+    @property
+    def options(self) -> dict[str, Any]:
+        """The reading options this monitor was made with, as :meth:`attach` takes them.
+
+        ``Monitor.attach(other_pid, **monitor.options)`` inspects another
+        process the same way, a child of the target say.
+        """
+        opts = self._inspector_opts
+        return dict(
+            native_frames=opts["native"],
+            gc_markers=opts["gc_markers"],
+            cache_frames=opts["cache_frames"],
+            opcodes=opts["opcodes"],
+        )
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def captures_output(self) -> bool:
+        """Whether :meth:`spawn` was asked to ``capture_output``."""
+        return self._output is not None
+
+    def output_lines(self, since: int = 0) -> tuple[int, list[str]]:
+        """The captured output of the child from line number ``since`` on.
+
+        Returns ``(cursor, lines)``. Lines are numbered from 0 in the order
+        the child wrote them, and ``cursor`` is the number the next line
+        will get, so passing it back as ``since`` returns only what arrived
+        in between::
+
+            cursor = 0
+            while ...:
+                cursor, new = monitor.output_lines(cursor)
+
+        Only the last :data:`OUTPUT_LINES` lines are kept: lines that fell
+        out before they were asked for are skipped, which a caller can
+        tell from ``cursor - since > len(lines)``. Without
+        ``capture_output`` there is never any output, and ``(since, [])``
+        comes back. Output keeps being collected after :meth:`close` until
+        the child exits, and stays readable.
+        """
+        if self._output is None:
+            return since, []
+        return self._output.lines(since)
+
+    def close(self, *, kill_child: bool = True, grace: float = 3.0) -> None:
+        """Release the target and, with ``kill_child``, end a spawned child.
+
+        The child is asked to terminate first (SIGTERM on POSIX) so it can
+        run its cleanup, and killed only if it is still there ``grace``
+        seconds later. On Windows terminating is already a hard kill.
+        After this, reading the target raises :class:`SgrudError`. Calling
+        it again does nothing more than ending a child the first call left
+        running.
+        """
         with self._lock:
+            self._closed = True
             for inspector in self._inspectors.values():
                 inspector.close()
             self._inspectors.clear()
-        if self._child is not None and kill_child and self._child.poll() is None:
-            self._child.kill()
-            self._child.wait()
+        child = self._child
+        if child is not None and kill_child and child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(max(grace, 0.0))
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
 
     def __enter__(self) -> Monitor:
         return self
@@ -322,12 +528,19 @@ class Monitor:
     def __exit__(self, *exc) -> None:
         self.close()
 
+    def _check_open(self) -> None:
+        if self._closed:
+            raise SgrudError(f"the monitor of process {self.pid} is closed")
+
     def _get_inspector(self, mode: str = "wall") -> RemoteInspector:
         """The inspector serving sampling ``mode``, built on first use."""
         if self.limited is not None:
             raise AttachError(self.pid, "limited mode", self.limited)
         key = unwinder_mode(mode)
         with self._lock:
+            # Checked under the lock, so close() cannot slip in between and
+            # leave a fresh unwinder behind.
+            self._check_open()
             inspector = self._inspectors.get(key)
             if inspector is None:
                 inspector = RemoteInspector(self.pid, mode=key, **self._inspector_opts)
@@ -355,19 +568,37 @@ class Monitor:
                 self._check_alive()
                 raise
 
-    def probe(self, *, types: int = 0, allocations: int = 10, timeout: float = 5.0):
+    def probe(
+        self,
+        *,
+        types: int = 0,
+        allocations: int = 10,
+        timeout: float = 5.0,
+        tracemalloc: Literal["start", "stop"] | None = None,
+        nframes: int = 1,
+    ) -> ProbeResult:
         """Run a script inside the target, see :func:`sgrud.probe.probe`.
 
         This is the one thing sgrud does that touches the target: its main
         thread runs the script at its next safe point. Fails in limited
         mode, since injecting code needs the same access as reading memory.
+        ``tracemalloc`` starts or stops tracing in the target, keeping
+        ``nframes`` frames per allocation when starting.
         """
         from .probe import probe
 
+        self._check_open()
         if self.limited is not None:
             raise AttachError(self.pid, "limited mode", self.limited)
         self._check_alive()
-        return probe(self.pid, types=types, allocations=allocations, timeout=timeout)
+        return probe(
+            self.pid,
+            types=types,
+            allocations=allocations,
+            timeout=timeout,
+            tracemalloc=tracemalloc,
+            nframes=nframes,
+        )
 
     def read_stats(self, mode: str = "wall") -> dict[str, int | float]:
         """Counters of the reader used for ``mode``: memory reads, bytes, cache hits.
@@ -393,6 +624,9 @@ class Monitor:
             self._child_cpu.clear()
             self._faults = None
             self._throttle = None
+            self._io = None
+            self._switches = None
+            self._thread_sched.clear()
             self._gc.reset_rates()
 
     def _check_alive(self) -> None:
@@ -413,6 +647,7 @@ class Monitor:
         ipc: bool = True,
     ) -> Snapshot:
         """Collect one snapshot. Sections that fail are reported in ``errors``."""
+        self._check_open()
         self._check_alive()
         now = time.monotonic()
         errors: dict[str, str] = {}
@@ -428,26 +663,24 @@ class Monitor:
         throttle = _RateSample(now, (float(stat.cgroup.periods), float(stat.cgroup.throttled)))
         cgroup = replace(stat.cgroup, throttled_percent=_share(self._throttle, throttle.values))
         self._throttle = throttle
-        cpu_percent, self._proc_cpu = _cpu_percent(self._proc_cpu, now, stat.utime + stat.stime)
-        process = Process(
-            pid=self.pid,
-            exe=stat.exe,
-            cmdline=stat.cmdline,
-            state=stat.state,
-            num_threads=stat.num_threads,
-            memory=stat.memory,
-            user_time=stat.utime,
-            system_time=stat.stime,
-            uptime=max(time.time() - self._stats.start_time, 0.0),
-            cpu_percent=cpu_percent,
-            page_faults=stat.page_faults,
-            major_faults=stat.major_faults,
-            fault_rate=fault_rate,
-            major_fault_rate=major_fault_rate,
-            limits=stat.limits,
-            cgroup=cgroup,
-            cpus_allowed=stat.cpus_allowed,
-        )
+        proc_cpu, self._proc_cpu = _cpu_percent(self._proc_cpu, now, stat.utime + stat.stime)
+        io = stat.io
+        if io is None:
+            self._io = None
+        else:
+            counters = (io.read_bytes, io.write_bytes, io.read_count, io.write_count)
+            sample = _RateSample(now, tuple(float(v) for v in counters))
+            read_rate, write_rate, read_count_rate, write_count_rate = _rates(
+                self._io, now, sample.values
+            )
+            self._io = sample
+            io = replace(
+                io,
+                read_rate=read_rate,
+                write_rate=write_rate,
+                read_count_rate=read_count_rate,
+                write_count_rate=write_count_rate,
+            )
 
         remote: dict[int, tuple[int, ThreadStatus, tuple]] = {}
         inspector: RemoteInspector | None = None
@@ -509,10 +742,18 @@ class Monitor:
                 if tstat.state == "running":
                     status |= ThreadStatus.ON_CPU
             cpu_percent = None
+            wait_percent = timeslice_rate = None
             if tstat is not None:
                 cpu_percent, self._thread_cpu[tid] = _cpu_percent(
                     self._thread_cpu.get(tid), now, tstat.utime + tstat.stime
                 )
+                if tstat.sched_wait is not None:
+                    sched = _RateSample(now, (tstat.sched_wait, float(tstat.timeslices)))
+                    wait_rate, timeslice_rate = _rates(
+                        self._thread_sched.get(tid), now, sched.values
+                    )
+                    wait_percent = None if wait_rate is None else 100.0 * wait_rate
+                    self._thread_sched[tid] = sched
             threads.append(
                 Thread(
                     tid=tid,
@@ -525,10 +766,42 @@ class Monitor:
                     cpu_percent=cpu_percent,
                     frames=frames,
                     syscall=decode_syscall(tstat.syscall, files_by_fd) if tstat else None,
+                    sched_wait=tstat.sched_wait if tstat else None,
+                    sched_wait_percent=wait_percent,
+                    timeslices=tstat.timeslices if tstat else -1,
+                    timeslice_rate=timeslice_rate,
                 )
             )
         for gone in set(self._thread_cpu) - set(tids):
             del self._thread_cpu[gone]
+        for gone in set(self._thread_sched) - set(tids):
+            del self._thread_sched[gone]
+
+        switches, switch_rate = self._switches_rate(stat.ctx_switches, threads, now)
+        process = Process(
+            pid=self.pid,
+            exe=stat.exe,
+            cmdline=stat.cmdline,
+            state=stat.state,
+            num_threads=stat.num_threads,
+            memory=stat.memory,
+            user_time=stat.utime,
+            system_time=stat.stime,
+            uptime=max(time.time() - self._stats.start_time, 0.0),
+            cpu_percent=proc_cpu,
+            page_faults=stat.page_faults,
+            major_faults=stat.major_faults,
+            fault_rate=fault_rate,
+            major_fault_rate=major_fault_rate,
+            limits=stat.limits,
+            cgroup=cgroup,
+            cpus_allowed=stat.cpus_allowed,
+            io=io,
+            ctx_switches=switches,
+            ctx_switch_rate=switch_rate,
+            sched_wait=_sum_known(t.sched_wait for t in threads),
+            sched_wait_percent=_sum_known(t.sched_wait_percent for t in threads),
+        )
 
         task_list: tuple[Task, ...] = ()
         if tasks and inspector is not None:
@@ -562,6 +835,27 @@ class Monitor:
             ipc=ipc_info,
             errors=errors,
         )
+
+    def _switches_rate(
+        self, total: int, threads: Sequence[Thread], now: float
+    ) -> tuple[int, float | None]:
+        """The process's context switches and their rate.
+
+        ``total`` is what the OS reports for the whole process, -1 where it
+        keeps them per thread (Linux). Then the threads' timeslices are
+        summed, and so are the rates of the threads seen in both snapshots,
+        which a thread exiting in between cannot drive negative.
+        """
+        if total >= 0:
+            sample = _RateSample(now, (float(total),))
+            (rate,) = _rates(self._switches, now, sample.values)
+            self._switches = sample
+            return total, rate
+        self._switches = None
+        known = [t for t in threads if t.timeslices >= 0]
+        if not known:
+            return -1, None
+        return sum(t.timeslices for t in known), _sum_known(t.timeslice_rate for t in known)
 
     def _children(self, now: float) -> tuple[ChildProcess, ...]:
         stats = self._stats.children()

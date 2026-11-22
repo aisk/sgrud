@@ -95,12 +95,23 @@ class Sampler:
         self.stop()
 
     def close(self) -> None:
-        """Stop sampling and write out every recorder."""
+        """Stop sampling and write out every recorder.
+
+        Every recorder is closed even when one fails to write, and the
+        first failure is raised once they all had their turn.
+        """
         # A read still in flight after the timeout records nothing, see stop().
         self.stop()
+        first: BaseException | None = None
         for recorder in self.recorders:
-            recorder.close()
+            try:
+                recorder.close()
+            except Exception as e:
+                if first is None:
+                    first = e
         self.recorders.clear()
+        if first is not None:
+            raise first
 
     def _sample(self, stop: threading.Event) -> None:
         # The mode is read on every sample so the UI can switch it live.

@@ -8,7 +8,6 @@ only, so the UI can be driven by recorded snapshots in tests.
 
 from __future__ import annotations
 
-import math
 import os
 import zlib
 from collections import deque
@@ -858,16 +857,9 @@ class SgrudApp(App[int]):
         if child is None or not child.python:
             self.notify("Select a Python child process", severity="warning")
             return
-        opts = self.monitor._inspector_opts
         monitor = None
         try:
-            monitor = Monitor.attach(
-                child.pid,
-                native_frames=opts["native"],
-                gc_markers=opts["gc_markers"],
-                cache_frames=opts["cache_frames"],
-                opcodes=opts["opcodes"],
-            )
+            monitor = Monitor.attach(child.pid, **self.monitor.options)
             snap = monitor.snapshot(**self.sections)
         except (SgrudError, OSError, psutil.Error) as exc:
             if monitor is not None:
@@ -1144,7 +1136,7 @@ class SgrudApp(App[int]):
             hist.add_row(
                 str(c.generation),
                 str(c.index),
-                "?" if math.isnan(c.age) else human_duration(max(c.age, 0.0)),
+                "?" if c.age is None else human_duration(max(c.age, 0.0)),
                 human_duration(c.duration),
                 human_count(c.collected),
                 human_count(c.survivors),

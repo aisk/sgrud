@@ -25,7 +25,7 @@ import sys
 import tempfile
 import time
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 import psutil
 
@@ -52,13 +52,24 @@ try:
     _out["cwd"] = os.getcwd()
     if TYPES:
         _objects = gc.get_objects()
-        _counts = {}
+        # Count by type object, which is cheap, and name the types after.
+        _by_type = {}
         for _o in _objects:
-            _name = type(_o).__name__
-            _counts[_name] = _counts.get(_name, 0) + 1
+            _t = type(_o)
+            _by_type[_t] = _by_type.get(_t, 0) + 1
+        _counts = {}
+        for _t, _n in _by_type.items():
+            _module = str(getattr(_t, "__module__", None) or "builtins")
+            _qualname = getattr(_t, "__qualname__", _t.__name__)
+            _name = _qualname if _module == "builtins" else f"{_module}.{_qualname}"
+            _counts[_name] = _counts.get(_name, 0) + _n
         _out["tracked"] = len(_objects)
         _out["types"] = sorted(_counts.items(), key=lambda kv: -kv[1])[:TYPES]
-        del _objects, _counts
+        del _objects, _by_type, _counts
+    # Absent when an older sgrud wrote the header.
+    _action = globals().get("TRACEMALLOC")
+    if _action == "start" and not tracemalloc.is_tracing():
+        tracemalloc.start(NFRAMES)
     if tracemalloc.is_tracing():
         _stats = tracemalloc.take_snapshot().statistics("lineno")[:ALLOCATIONS]
         _out["tracemalloc"] = {
@@ -68,6 +79,10 @@ try:
                 (f.traceback[0].filename, f.traceback[0].lineno, f.size, f.count) for f in _stats
             ],
         }
+    if _action == "stop":
+        tracemalloc.stop()
+    _out["tracing"] = tracemalloc.is_tracing()
+    _out["nframes"] = tracemalloc.get_traceback_limit() if _out["tracing"] else 0
 except BaseException as _e:
     _out = {"error": f"{type(_e).__name__}: {_e}"}
 _out["elapsed"] = time.perf_counter() - _t0
@@ -87,10 +102,32 @@ if os.path.exists(ABANDONED):
 
 @dataclass(frozen=True, slots=True)
 class TypeCount:
-    """How many tracked objects of one type the target holds."""
+    """How many tracked objects of one type the target holds.
+
+    ``name`` is qualified by the type's module, ``collections.OrderedDict``
+    say, so unrelated classes of the same name stay apart. Builtin types
+    keep their bare names (``dict``, ``list``).
+    """
 
     name: str
     count: int
+
+
+@dataclass(frozen=True, slots=True)
+class TypeGrowth:
+    """How the count of one type changed between two probes, see :func:`diff_types`."""
+
+    name: str
+    before: int
+    after: int
+    #: True when one of the probes did not list the type and listed only
+    #: the most common types, so its count there was taken as 0 but may
+    #: have been up to the smallest count that histogram did list.
+    uncertain: bool = False
+
+    @property
+    def delta(self) -> int:
+        return self.after - self.before
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,29 +171,62 @@ class ProbeResult:
     tracked: int = -1
     #: The most common types among tracked objects, when asked for.
     types: tuple[TypeCount, ...] = ()
-    #: Only when the target has tracemalloc running.
+    #: Only when the target has tracemalloc running, or ran it until the
+    #: probe stopped it.
     tracemalloc_traced: int = 0
     tracemalloc_peak: int = 0
     allocations: tuple[Allocation, ...] = ()
+    #: Whether tracemalloc is tracing in the target once the probe is done,
+    #: so after it was started or stopped, and the frames it keeps per
+    #: allocation, 0 when it is off.
+    tracemalloc_tracing: bool = False
+    tracemalloc_nframes: int = 0
 
     @property
     def tracing(self) -> bool:
+        """Whether the probe brought back a tracemalloc snapshot."""
         return self.tracemalloc_peak > 0 or bool(self.allocations)
+
+    @property
+    def types_complete(self) -> bool:
+        """Whether :attr:`types` lists every type, not just the most common."""
+        return self.tracked >= 0 and sum(t.count for t in self.types) >= self.tracked
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
 
 
-def probe(pid: int, *, types: int = 0, allocations: int = 10, timeout: float = 5.0) -> ProbeResult:
+def probe(
+    pid: int,
+    *,
+    types: int = 0,
+    allocations: int = 10,
+    timeout: float = 5.0,
+    tracemalloc: Literal["start", "stop"] | None = None,
+    nframes: int = 1,
+) -> ProbeResult:
     """Run the probe script in ``pid`` and wait for its answer.
 
     ``types`` is how many entries the type histogram should have, 0 to skip
     it, which also skips walking every tracked object. ``allocations`` is
     how many tracemalloc lines to bring back when the target is tracing.
+
+    ``tracemalloc="start"`` starts tracing in the target, keeping
+    ``nframes`` frames of each allocation's traceback, unless it traces
+    already. Tracing slows every allocation of the target down and costs
+    memory for each live block, so stop it again with ``"stop"``, which
+    still brings back what was traced before it stops. The result's
+    :attr:`~ProbeResult.tracemalloc_tracing` says where tracing stands.
+
     Raises SgrudError when the target refuses or does not answer within
     ``timeout`` seconds, which happens when its main thread is stuck in C
-    code or the target was started with ``-X disable-remote-debug``.
+    code or the target was started with ``-X disable-remote-debug``, and
+    when its answer cannot be read.
     """
+    if tracemalloc not in (None, "start", "stop"):
+        raise ValueError("tracemalloc must be 'start', 'stop' or None")
+    if nframes < 1:
+        raise ValueError("nframes must be at least 1")
     if not hasattr(sys, "remote_exec"):
         raise SgrudError("this Python has no sys.remote_exec, so it cannot probe")
     target_uid = None
@@ -184,6 +254,7 @@ def probe(pid: int, *, types: int = 0, allocations: int = 10, timeout: float = 5
         with open(script, "x") as f:
             f.write(
                 f"TYPES = {int(types)}\nALLOCATIONS = {int(allocations)}\n"
+                f"TRACEMALLOC = {tracemalloc!r}\nNFRAMES = {int(nframes)}\n"
                 f"RESULT = {result!r}\nABANDONED = {abandoned!r}\n"
             )
             f.write(_SCRIPT)
@@ -215,33 +286,89 @@ def probe(pid: int, *, types: int = 0, allocations: int = 10, timeout: float = 5
                 )
             time.sleep(0.005)
         answered = True
-        with open(result) as f:
-            data = json.load(f)
+        try:
+            with open(result, encoding="utf-8") as f:
+                data = json.load(f)
+        except ValueError as e:  # JSONDecodeError and UnicodeDecodeError alike
+            raise SgrudError(f"process {pid} sent back an unreadable probe result: {e}") from e
     finally:
         _release(directory, abandoned, result, pending=sent and not answered)
+    round_trip = time.monotonic() - started
+    try:
+        return parse_result(pid, data, round_trip)
+    except (KeyError, TypeError, ValueError, AttributeError) as e:
+        raise SgrudError(
+            f"process {pid} sent back an incomplete probe result: {type(e).__name__}: {e}"
+        ) from e
+
+
+def parse_result(pid: int, data: Any, round_trip: float) -> ProbeResult:
+    """Turn the JSON the probe script wrote into a :class:`ProbeResult`.
+
+    Raises SgrudError for the script's own failure, and KeyError,
+    TypeError or ValueError for an answer of the wrong shape.
+    """
+    if not isinstance(data, dict):
+        raise TypeError(f"expected an object, got {type(data).__name__}")
     if "error" in data:
         raise SgrudError(f"the probe failed inside process {pid}: {data['error']}")
+    gc = data["gc"]
     trace = data.get("tracemalloc") or {}
     return ProbeResult(
         pid=pid,
-        gc_threshold=_triple(data["gc"]["threshold"]),
-        gc_count=_triple(data["gc"]["count"]),
-        gc_enabled=bool(data["gc"]["enabled"]),
-        gc_frozen=data["gc"]["frozen"],
-        gc_garbage=data["gc"]["garbage"],
-        allocated_blocks=data["allocated_blocks"],
-        modules=data["modules"],
-        thread_names=tuple(data["threads"]),
-        switch_interval=data["switch_interval"],
-        cwd=data["cwd"],
-        elapsed=data["elapsed"],
-        round_trip=time.monotonic() - started,
-        tracked=data.get("tracked", -1),
-        types=tuple(TypeCount(name, n) for name, n in data.get("types", ())),
-        tracemalloc_traced=trace.get("traced", 0),
-        tracemalloc_peak=trace.get("peak", 0),
-        allocations=tuple(Allocation(*item) for item in trace.get("top", ())),
+        gc_threshold=_triple(gc["threshold"]),
+        gc_count=_triple(gc["count"]),
+        gc_enabled=bool(gc["enabled"]),
+        gc_frozen=int(gc["frozen"]),
+        gc_garbage=int(gc["garbage"]),
+        allocated_blocks=int(data["allocated_blocks"]),
+        modules=int(data["modules"]),
+        thread_names=tuple(str(name) for name in data["threads"]),
+        switch_interval=float(data["switch_interval"]),
+        cwd=str(data["cwd"]),
+        elapsed=float(data["elapsed"]),
+        round_trip=round_trip,
+        tracked=int(data.get("tracked", -1)),
+        types=tuple(TypeCount(str(name), int(n)) for name, n in data.get("types", ())),
+        tracemalloc_traced=int(trace.get("traced", 0)),
+        tracemalloc_peak=int(trace.get("peak", 0)),
+        allocations=tuple(
+            Allocation(str(filename), int(lineno), int(size), int(count))
+            for filename, lineno, size, count in trace.get("top", ())
+        ),
+        tracemalloc_tracing=bool(data.get("tracing", False)),
+        tracemalloc_nframes=int(data.get("nframes", 0)),
     )
+
+
+def diff_types(before: ProbeResult, after: ProbeResult) -> list[TypeGrowth]:
+    """How the type histogram changed from ``before`` to ``after``, for leak hunting.
+
+    Types whose count changed, the largest growth first and the largest
+    shrinkage last. Both probes need a type histogram (``types`` > 0);
+    give them the same, generous ``types`` so that a type listed in one
+    is listed in the other too. One missing from a histogram counts as 0
+    there, which is exact when that histogram is complete (see
+    :attr:`ProbeResult.types_complete`) and marked
+    :attr:`~TypeGrowth.uncertain` when it is not.
+    """
+    if before.tracked < 0 or after.tracked < 0:
+        raise ValueError("both probes need a type histogram, probe with types > 0")
+    old = {t.name: t.count for t in before.types}
+    new = {t.name: t.count for t in after.types}
+    out: list[TypeGrowth] = []
+    for name in old.keys() | new.keys():
+        growth = TypeGrowth(
+            name,
+            old.get(name, 0),
+            new.get(name, 0),
+            uncertain=(name not in old and not before.types_complete)
+            or (name not in new and not after.types_complete),
+        )
+        if growth.delta:
+            out.append(growth)
+    out.sort(key=lambda g: (-g.delta, g.name))
+    return out
 
 
 def _release(directory: str, abandoned: str, result: str, *, pending: bool) -> None:

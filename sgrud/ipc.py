@@ -27,6 +27,7 @@ from __future__ import annotations
 import os
 import platform
 import socket
+import sys
 from collections.abc import Callable, Iterable
 from dataclasses import replace
 from typing import Any
@@ -361,11 +362,18 @@ def _linux_locks(pid: int, files: list[OpenFile]) -> list[FileLock]:
                     st = os.stat(f"/proc/{pid}/fd/{of.fd}")
                 except OSError:
                     continue
-                key = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
-                paths.setdefault(key, of.target)
+                paths.setdefault(lock_inode(st), of.target)
         return paths.get(inode, "")
 
     return parse_locks(text, pid, path_of)
+
+
+def lock_inode(st: os.stat_result) -> str:
+    """A file the way ``/proc/locks`` spells it: ``major:minor:inode``, in hex but the inode."""
+    if sys.platform == "win32":
+        # Windows has neither /proc/locks nor device numbers to split.
+        raise NotImplementedError("file locks are read on Linux only")
+    return f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
 
 
 _LOCK_KINDS = {"FLOCK": "flock", "POSIX": "posix", "OFDLCK": "ofd", "LEASE": "lease"}
@@ -423,12 +431,19 @@ def parse_locks(text: str, pid: int, path_of: Callable[[str], str]) -> list[File
     return out
 
 
-def _linux_mappings(pid: int) -> list[SharedMapping]:
-    try:
-        with open(f"/proc/{pid}/maps") as f:
-            text = f.read()
-    except FileNotFoundError as e:
-        raise ProcessLookupError(pid) from e
+def _linux_mappings(pid: int, maps: str | None = None) -> list[SharedMapping]:
+    """The shared memory in ``/proc/<pid>/maps``, or in ``maps`` when the caller has its text."""
+    if maps is None:
+        try:
+            with open(f"/proc/{pid}/maps") as f:
+                maps = f.read()
+        except FileNotFoundError as e:
+            raise ProcessLookupError(pid) from e
+    return parse_shared_mappings(maps)
+
+
+def parse_shared_mappings(text: str) -> list[SharedMapping]:
+    """The ``/dev/shm`` and memfd mappings in the text of ``/proc/<pid>/maps``, by path."""
     sizes: dict[str, int] = {}
     for line in text.splitlines():
         fields = line.split(None, 5)
@@ -455,12 +470,16 @@ def read_ipc(
     proc: psutil.Process,
     related: Iterable[int] = (),
     connections_of: Callable[[psutil.Process], Iterable[Any]] = connections,
+    *,
+    maps: str | None = None,
 ) -> IPC:
     """Collect the :class:`~sgrud.models.IPC` section for ``proc``.
 
     ``related`` are the pids whose descriptor tables are searched for the
     target's pipes and sockets, typically its parent and children.
     ``connections_of`` supplies the socket list, see :func:`connections`.
+    ``maps`` is the text of ``/proc/<pid>/maps`` when the caller has read
+    it already (Linux), so it is not read a second time.
     Raises ProcessLookupError when the process is gone.
     """
     pid = proc.pid
@@ -475,7 +494,7 @@ def read_ipc(
             max_fds=max_fds,
             files=tuple(files),
             locks=tuple(_linux_locks(pid, files)),
-            mappings=tuple(_linux_mappings(pid)),
+            mappings=tuple(_linux_mappings(pid, maps)),
         )
     try:
         num_fds = proc.num_handles() if WINDOWS else proc.num_fds()

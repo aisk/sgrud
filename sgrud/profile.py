@@ -8,21 +8,38 @@ sorted rows. It is safe to feed from one thread and read from another.
 
 from __future__ import annotations
 
+import heapq
 import math
 import threading
 import time
 from collections import Counter, deque
 from collections.abc import Hashable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
+from operator import itemgetter
 
 from .format import short_path
 from .models import Frame, Task
 
 FunctionKey = tuple[str, str]  # (funcname, filename)
 StackKey = tuple[FunctionKey, ...]  # outermost function first
+LineKey = tuple[str, str, int]  # (funcname, filename, lineno)
 
 #: The marker frame the unwinder inserts where a garbage collection is running.
 GC_KEY: FunctionKey = ("<GC>", "~")
+
+#: Where :class:`Hotspots` puts the samples of the rare stacks it folds
+#: away to stay under its ``max_stacks``, see :data:`OTHER_STACK`.
+OTHER_KEY: FunctionKey = ("<other stacks>", "~")
+#: The folded stacks, as one stack of their own.
+OTHER_STACK: StackKey = (OTHER_KEY,)
+#: The folded stacks that were inside a garbage collection. They keep the
+#: marker so :meth:`Hotspots.gc_sites` still counts their samples.
+OTHER_GC_STACK: StackKey = (OTHER_KEY, GC_KEY)
+
+#: Distinct stacks a cumulative :class:`Hotspots` keeps before folding the
+#: rarest. A deep stack takes a few hundred bytes, so this is tens of
+#: megabytes at most, and far more stacks than a flame graph can show.
+MAX_STACKS = 50_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,6 +56,19 @@ class HotspotRow:
     @property
     def synthetic(self) -> bool:
         return self.filename == "~" or self.funcname.startswith("<")
+
+
+@dataclass(frozen=True, slots=True)
+class LineRow:
+    """One source line and the samples in which it was being executed."""
+
+    funcname: str
+    filename: str
+    lineno: int
+    #: Samples in which this was the line of the innermost Python frame.
+    self_samples: int
+    #: Relative to the samples of the selected thread(s).
+    self_percent: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -104,6 +134,8 @@ class _ThreadCounts:
     #: Whole stacks, outermost function first. This is what a flame graph
     #: needs and, unlike the per-function counters, it keeps recursion as is.
     stacks: Counter[StackKey] = field(default_factory=Counter)
+    #: The line of the innermost frame that has one, per sample.
+    lines: Counter[LineKey] = field(default_factory=Counter)
 
 
 def _subtract[K](counter: Counter[K], key: K, count: int) -> None:
@@ -112,21 +144,50 @@ def _subtract[K](counter: Counter[K], key: K, count: int) -> None:
         del counter[key]
 
 
+def _line_key(frames: tuple[Frame, ...]) -> LineKey | None:
+    """The line of the innermost frame that has one, leaf frame first.
+
+    Marker frames have no line, so the samples under a ``<native>`` or
+    ``<GC>`` marker go to the Python line that called into C or allocated.
+    """
+    for f in frames:
+        if f.lineno is not None:
+            return (f.funcname, f.filename, f.lineno)
+    return None
+
+
 class Hotspots:
     """Counts self and total samples per function, per thread.
 
     ``window`` limits aggregation to the last N seconds; None accumulates
     until reset. Window history is discarded as samples age out, until
     :meth:`freeze` stops the clock once no more samples will come.
+
+    A cumulative aggregation keeps at most ``max_stacks`` distinct whole
+    stacks, which a long session over code with many distinct paths
+    would otherwise grow without bound. Past that the rarest stacks are
+    folded into one ``<other stacks>`` stack per thread (two, when some
+    of them were in a garbage collection), so every sample still counts
+    in :meth:`call_tree`, :meth:`folded` and :meth:`gc_sites`, only less
+    precisely placed. The per-function and per-line counts are kept in
+    full. A window needs no cap, since it forgets samples by itself.
     """
 
-    def __init__(self, *, window: float | None = None) -> None:
+    def __init__(self, *, window: float | None = None, max_stacks: int = MAX_STACKS) -> None:
         if window is not None and (window <= 0 or not math.isfinite(window)):
             raise ValueError("window must be finite and positive")
+        if max_stacks < 1:
+            raise ValueError("max_stacks must be positive")
         self.window = window
-        self._history: deque[tuple[float, Counter[tuple[int, StackKey]]]] = deque()
+        self.max_stacks = max_stacks
+        self._history: deque[tuple[float, Counter[tuple[int, StackKey, LineKey | None]]]] = deque()
         self._lock = threading.Lock()
         self._threads: dict[int, _ThreadCounts] = {}
+        # Distinct stacks over all threads. Only kept exact, and only needed,
+        # in cumulative mode: a window does not count the stacks it expires.
+        self._distinct = 0
+        # One copy of each function key, shared by every stored stack.
+        self._keys: dict[FunctionKey, FunctionKey] = {}
         self.samples = 0
         self.started = time.monotonic()
         self.first_sample_at: float | None = None
@@ -137,6 +198,8 @@ class Hotspots:
         with self._lock:
             self._threads.clear()
             self._history.clear()
+            self._distinct = 0
+            self._keys.clear()
             self.samples = 0
             self.started = time.monotonic()
             self.first_sample_at = self.last_sample_at = None
@@ -175,7 +238,7 @@ class Hotspots:
         """
         with self._lock:
             self._expire()
-            recorded: Counter[tuple[int, StackKey]] = Counter()
+            recorded: Counter[tuple[int, StackKey, LineKey | None]] = Counter()
             self.samples += 1
             self.last_sample_at = time.monotonic()
             if self.first_sample_at is None:
@@ -190,9 +253,19 @@ class Hotspots:
                 leaf = frames[0]
                 counts.self_counts[(leaf.funcname, leaf.filename)] += 1
                 stack = tuple((f.funcname, f.filename) for f in reversed(frames))
-                counts.stacks[stack] += 1
+                if stack in counts.stacks:
+                    counts.stacks[stack] += 1
+                else:
+                    # A new stack is rare once a profile warms up, so this
+                    # is where the copies of its function keys are shared.
+                    keys = self._keys
+                    counts.stacks[tuple(keys.setdefault(k, k) for k in stack)] = 1
+                    self._distinct += 1
+                line = _line_key(frames)
+                if line is not None:
+                    counts.lines[line] += 1
                 if self.window is not None:
-                    recorded[(tid, stack)] += 1
+                    recorded[(tid, stack, line)] += 1
                 # Count each function once per sample so recursion does not
                 # inflate its total beyond 100 percent.
                 seen: set[FunctionKey] = set()
@@ -204,6 +277,32 @@ class Hotspots:
 
             if self.window is not None:
                 self._history.append((self.last_sample_at, recorded))
+            elif self._distinct > self.max_stacks:
+                self._fold()
+
+    def _fold(self) -> None:
+        """Fold the rarest stacks into the ``<other stacks>`` ones, holding the lock.
+
+        Folds down to nine tenths of :attr:`max_stacks`, so the next fold
+        is thousands of new stacks away rather than one. Only for the
+        cumulative mode: a window subtracts expired samples by their exact
+        stack, which folding would have removed.
+        """
+        excess = self._distinct - self.max_stacks * 9 // 10
+        candidates = (
+            (n, tid, stack)
+            for tid, counts in self._threads.items()
+            for stack, n in counts.stacks.items()
+            if stack[0] != OTHER_KEY
+        )
+        for n, tid, stack in heapq.nsmallest(excess, candidates, key=itemgetter(0)):
+            counts = self._threads[tid]
+            del counts.stacks[stack]
+            other = OTHER_GC_STACK if GC_KEY in stack else OTHER_STACK
+            if other not in counts.stacks:
+                self._distinct += 1
+            counts.stacks[other] += n
+            self._distinct -= 1
 
     def _expire(self) -> None:
         """Remove expired samples while holding the lock, including idle reads."""
@@ -213,11 +312,13 @@ class Hotspots:
         while self._history and self._history[0][0] <= cutoff:
             _, stacks = self._history.popleft()
             self.samples -= 1
-            for (tid, stack), n in stacks.items():
+            for (tid, stack, line), n in stacks.items():
                 counts = self._threads[tid]
                 counts.samples -= n
                 _subtract(counts.stacks, stack, n)
                 _subtract(counts.self_counts, stack[-1], n)
+                if line is not None:
+                    _subtract(counts.lines, line, n)
                 for key in set(stack):
                     _subtract(counts.total_counts, key, n)
                 if counts.samples == 0:
@@ -289,6 +390,36 @@ class Hotspots:
             rows.sort(key=lambda r: (-r.total_samples, -r.self_samples, r.funcname))
         else:
             rows.sort(key=lambda r: (-r.self_samples, -r.total_samples, r.funcname))
+        return rows[:limit] if limit is not None else rows
+
+    def line_rows(self, *, thread: int | None = None, limit: int | None = None) -> list[LineRow]:
+        """Source lines by self samples, for one thread or merged over all threads.
+
+        A sample counts for the line of its innermost frame that has one,
+        so the time under a ``<native>`` or ``<GC>`` marker goes to the
+        line that called into C or triggered the collection. Percentages
+        are relative to the samples of the selected thread(s), as in
+        :meth:`rows`. Ties are ordered by file and line.
+        """
+        with self._lock:
+            self._expire()
+            if thread is None:
+                selected = list(self._threads.values())
+            else:
+                counts = self._threads.get(thread)
+                selected = [counts] if counts else []
+            lines: Counter[LineKey] = Counter()
+            samples = 0
+            for counts in selected:
+                samples += counts.samples
+                lines.update(counts.lines)
+        if samples == 0:
+            return []
+        rows = [
+            LineRow(func, filename, lineno, n, 100.0 * n / samples)
+            for (func, filename, lineno), n in lines.items()
+        ]
+        rows.sort(key=lambda r: (-r.self_samples, r.filename, r.lineno, r.funcname))
         return rows[:limit] if limit is not None else rows
 
     def gc_sites(

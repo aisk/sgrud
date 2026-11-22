@@ -5,11 +5,16 @@ executable, state) on Linux, macOS and Windows. Per-thread data goes past
 what psutil exposes, so it is platform specific:
 
 - Linux: one read of ``/proc/<pid>/task/<tid>/stat`` gives CPU times, the
-  scheduler state and the thread name. ``/proc/<pid>/status``,
+  scheduler state and the thread name, and one of ``schedstat`` next to
+  it the time the thread waited for a CPU. ``/proc/<pid>/status``,
   ``smaps_rollup``, ``maps`` and ``stat`` add the memory breakdown and
   page faults, and the cgroup files add the container's memory limit,
-  CPU quota and throttling, OOM kills and pid limit. Together those reads
-  cost well under a millisecond.
+  CPU quota and throttling, OOM kills, pid limit and pressure stall
+  figures. ``smaps_rollup`` walks the target's page tables under its
+  memory map lock, which is not free for a process of many gigabytes, so
+  it and ``maps`` are refreshed at a bounded duty cycle, see
+  :data:`MEMORY_DETAIL_INTERVAL`. The other reads cost well under a
+  millisecond together.
 - Windows: psutil lists threads with CPU times and ``GetThreadDescription``
   adds the name. Windows has no cheap per-thread scheduler state.
 - macOS: psutil numbers threads by index rather than by the id that
@@ -26,14 +31,14 @@ import os
 import sys
 import time
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import SimpleNamespace
 from typing import Any
 
 import psutil
 
 from .errors import NotSupported
-from .models import IPC, Cgroup, Memory, MemoryLimits
+from .models import IPC, Cgroup, IOCounters, Memory, MemoryLimits, Pressure
 
 LINUX = sys.platform.startswith("linux")
 MACOS = sys.platform == "darwin"
@@ -72,6 +77,22 @@ USS_INTERVAL = 1.0
 #: How often the socket addresses of the ipc section are refreshed. psutil
 #: parses the system wide ``/proc/net`` tables for them, a few milliseconds.
 CONNECTIONS_INTERVAL = 1.0
+#: The shortest time between two reads of the Linux memory details,
+#: ``smaps_rollup`` and ``maps``. Snapshots in between reuse the figures
+#: (USS, PSS, huge pages, the brk heap, anonymous mappings and the shared
+#: memory of the ipc section). ``smaps_rollup`` walks every page table
+#: entry of the target while holding its memory map lock, which stalls the
+#: target's own ``mmap`` and page faults for that long.
+MEMORY_DETAIL_INTERVAL = 1.0
+#: The interval also stretches to this many times what the last read
+#: took, so the time the target's memory map is locked for stays below
+#: one fiftieth of wall time however large the target grows.
+MEMORY_DETAIL_COST_FACTOR = 50.0
+
+
+def memory_detail_interval(cost: float) -> float:
+    """Seconds to reuse the memory details whose last read took ``cost`` seconds."""
+    return max(MEMORY_DETAIL_INTERVAL, MEMORY_DETAIL_COST_FACTOR * cost)
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +109,11 @@ class ProcessStat:
     limits: MemoryLimits = MemoryLimits()
     cgroup: Cgroup = Cgroup()
     cpus_allowed: int = 0
+    #: Cumulative counters, rates left to the caller. ``None`` where unknown.
+    io: IOCounters | None = None
+    #: Context switches of the whole process, -1 where unknown. Linux
+    #: keeps them per thread only, see :attr:`ThreadStat.timeslices`.
+    ctx_switches: int = -1
 
 
 @dataclass(frozen=True, slots=True)
@@ -116,6 +142,28 @@ class ThreadStat:
     #: The raw ``/proc/<pid>/task/<tid>/syscall`` line, "" where unreadable
     #: or unsupported. See :func:`sgrud.ipc.decode_syscall`.
     syscall: str = ""
+    #: From ``/proc/<pid>/task/<tid>/schedstat`` (Linux): seconds spent
+    #: runnable but waiting for a CPU, ``None`` where unknown, and times
+    #: the thread was put on a CPU, -1 where unknown.
+    sched_wait: float | None = None
+    timeslices: int = -1
+
+
+@dataclass(frozen=True, slots=True)
+class _MemoryDetail:
+    """The expensive Linux memory figures, with when they were read and what it took."""
+
+    #: ``Pss``, ``Private_Clean``, ``Private_Dirty`` and ``AnonHugePages``
+    #: from ``smaps_rollup`` in bytes, 0 on kernels without the file.
+    rollup: dict[str, int]
+    #: The text of ``/proc/<pid>/maps``, shared with the ipc section.
+    maps: str
+    #: :func:`_linux_maps` of ``maps``.
+    brk: int
+    anon_mapped: int
+    #: ``time.monotonic()`` of the read and the seconds it took.
+    read_at: float
+    cost: float
 
 
 def pid_exists(pid: int) -> bool:
@@ -162,6 +210,7 @@ class ProcessStats:
         self._uss: tuple[float, int] = (float("-inf"), 0)
         self._connections: tuple[float, list[Any]] = (float("-inf"), [])
         self._cgroup: _CgroupFiles | None = _linux_cgroup_files(pid) if LINUX else None
+        self._detail: _MemoryDetail | None = None
 
     def is_running(self) -> bool:
         """Whether the process exists and its pid has not been recycled."""
@@ -179,6 +228,9 @@ class ProcessStats:
         """Open descriptors, locks and shared memory, see :func:`sgrud.ipc.read_ipc`.
 
         Socket addresses are refreshed at most every :data:`CONNECTIONS_INTERVAL`.
+        On Linux the shared memory mappings come from the ``maps`` text the
+        memory figures were computed from, so it is read once for both and
+        is as old as they are, see :data:`MEMORY_DETAIL_INTERVAL`.
         """
         from .ipc import connections, read_ipc
 
@@ -190,7 +242,41 @@ class ProcessStats:
                 self._connections = (now, value)
             return value
 
-        return read_ipc(self._proc, related, cached)
+        maps = self._memory_detail(refresh=False).maps if LINUX else None
+        return read_ipc(self._proc, related, cached, maps=maps)
+
+    def _memory_detail(self, *, refresh: bool = True) -> _MemoryDetail:
+        """``smaps_rollup`` and ``maps``, reread only once they are due.
+
+        They are due :func:`memory_detail_interval` after the last read.
+        Without ``refresh`` whatever was read last is returned, and only a
+        first read is made, so a snapshot reads ``maps`` at most once.
+        """
+        now = time.monotonic()
+        detail = self._detail
+        if detail is not None and (
+            not refresh or now - detail.read_at < memory_detail_interval(detail.cost)
+        ):
+            return detail
+        started = time.perf_counter()
+        try:
+            rollup = _read(f"/proc/{self.pid}/smaps_rollup")
+        except ProcessLookupError:
+            if not os.path.exists(f"/proc/{self.pid}"):
+                raise
+            rollup = ""  # kernels before 4.14
+        maps = _read(f"/proc/{self.pid}/maps")
+        cost = time.perf_counter() - started
+        brk, anon_mapped = _linux_maps(maps)
+        self._detail = _MemoryDetail(
+            rollup=_kib_fields(rollup, ("Pss", "Private_Clean", "Private_Dirty", "AnonHugePages")),
+            maps=maps,
+            brk=brk,
+            anon_mapped=anon_mapped,
+            read_at=now,
+            cost=cost,
+        )
+        return self._detail
 
     def process(self) -> ProcessStat:
         p = self._proc
@@ -206,12 +292,21 @@ class ProcessStats:
                 num_threads = _allowed(p.num_threads, 0)
                 exe = _optional(p.exe, "")
                 cmdline = tuple(_optional(p.cmdline, ()))
+                io = _io_counters(p)
+                ctx_switches = -1
+                if not LINUX:
+                    # Linux's figure is the main thread's alone, see ThreadStat.
+                    switches = _allowed(p.num_ctx_switches, None)
+                    if switches is not None:
+                        ctx_switches = switches.voluntary + switches.involuntary
         except psutil.NoSuchProcess as e:
             raise ProcessLookupError(self.pid) from e
         cgroup, cpus_allowed = Cgroup(), 0
         if LINUX:
             status = _read(f"/proc/{self.pid}/status")
-            memory, faults, major = _linux_memory(self.pid, mem, status)
+            detail = self._memory_detail()
+            memory = _linux_memory(mem, status, detail.rollup, detail.brk, detail.anon_mapped)
+            faults, major = _linux_faults(_read(f"/proc/{self.pid}/stat"))
             limits = _linux_limits(self.pid, self._proc)
             cgroup = _linux_cgroup(self._cgroup)
             cpus_allowed = _cpus_allowed(status)
@@ -250,6 +345,8 @@ class ProcessStats:
             limits=limits,
             cgroup=cgroup,
             cpus_allowed=cpus_allowed,
+            io=io,
+            ctx_switches=ctx_switches,
         )
 
     def _uss_cached(self) -> int:
@@ -327,6 +424,25 @@ class ProcessStats:
             t.id: ThreadStat(t.id, _windows_thread_name(t.id), "", t.user_time, t.system_time)
             for t in raw
         }
+
+
+def _io_counters(proc: psutil.Process) -> IOCounters | None:
+    """The process's I/O counters, ``None`` where psutil has none (macOS) or is denied."""
+    read = getattr(proc, "io_counters", None)
+    if read is None:
+        return None
+    try:
+        io = read()
+    except psutil.NoSuchProcess:
+        raise
+    except psutil.Error, OSError, NotImplementedError:
+        return None
+    return IOCounters(
+        read_bytes=io.read_bytes,
+        write_bytes=io.write_bytes,
+        read_count=io.read_count,
+        write_count=io.write_count,
+    )
 
 
 def exe(pid: int) -> str:
@@ -450,27 +566,20 @@ def _kib_fields(text: str, wanted: tuple[str, ...]) -> dict[str, int]:
     return out
 
 
-def _linux_memory(pid: int, mem: Any, status_text: str) -> tuple[Memory, int, int]:
-    """(Memory, page faults, major faults) from /proc, on top of psutil's statm figures.
+def _linux_memory(
+    mem: Any, status_text: str, rollup: dict[str, int], brk: int, anon_mapped: int
+) -> Memory:
+    """The memory figures from /proc, on top of psutil's statm figures.
 
     ``status_text`` is the content of ``/proc/<pid>/status``, which the
-    caller reads once for this and :func:`_cpus_allowed`.
+    caller reads once for this and :func:`_cpus_allowed`. ``rollup`` holds
+    the ``smaps_rollup`` fields in bytes and ``brk`` and ``anon_mapped``
+    come from :func:`_linux_maps`, which the caller refreshes less often.
     """
     status = _kib_fields(
         status_text, ("VmHWM", "VmSwap", "VmPeak", "RssAnon", "RssFile", "RssShmem")
     )
-    try:
-        rollup = _kib_fields(
-            _read(f"/proc/{pid}/smaps_rollup"),
-            ("Pss", "Private_Clean", "Private_Dirty", "AnonHugePages"),
-        )
-    except ProcessLookupError:
-        if not os.path.exists(f"/proc/{pid}"):
-            raise
-        rollup = {}  # kernels before 4.14
-    brk, anon_mapped = _linux_maps(_read(f"/proc/{pid}/maps"))
-    faults, major = _linux_faults(_read(f"/proc/{pid}/stat"))
-    memory = Memory(
+    return Memory(
         rss=mem.rss,
         vms=mem.vms,
         peak_rss=status["VmHWM"],
@@ -487,7 +596,6 @@ def _linux_memory(pid: int, mem: Any, status_text: str) -> tuple[Memory, int, in
         huge=rollup.get("AnonHugePages", 0),
         peak_vms=status["VmPeak"],
     )
-    return memory, faults, major
 
 
 def _linux_maps(text: str) -> tuple[int, int]:
@@ -614,19 +722,19 @@ def _linux_cgroup(files: _CgroupFiles | None) -> Cgroup:
     """
     if files is None:
         return Cgroup()
-    memory = dict(
+    memory = Cgroup(
+        path=files.path,
         memory_limit=_cgroup_bytes(files.limit),
         memory_high=_cgroup_bytes(files.high),
         memory_usage=_cgroup_bytes(files.usage),
     )
     if not files.v2:
-        return Cgroup(path=files.path, **memory)
+        return memory
     base = files.v2
     cpu = _cgroup_counters(_cgroup_text(f"{base}/cpu.stat"))
     events = _cgroup_counters(_cgroup_text(f"{base}/memory.events"))
-    return Cgroup(
-        path=files.path,
-        **memory,
+    return replace(
+        memory,
         cpu_quota=_cpu_quota(_cgroup_text(f"{base}/cpu.max")),
         periods=cpu.get("nr_periods", 0),
         throttled=cpu.get("nr_throttled", 0),
@@ -636,6 +744,45 @@ def _linux_cgroup(files: _CgroupFiles | None) -> Cgroup:
         high_hits=events.get("high", -1),
         pids_max=_pids_max(_cgroup_text(f"{base}/pids.max")),
         pids_current=_pids_max(_cgroup_text(f"{base}/pids.current")),
+        cpu_pressure=parse_pressure(_cgroup_text(f"{base}/cpu.pressure")),
+        memory_pressure=parse_pressure(_cgroup_text(f"{base}/memory.pressure")),
+        io_pressure=parse_pressure(_cgroup_text(f"{base}/io.pressure")),
+    )
+
+
+def parse_pressure(text: str) -> Pressure | None:
+    """The text of a PSI file such as ``cpu.pressure``.
+
+    That is a ``some avg10=1.23 avg60=0.50 avg300=0.10 total=123456``
+    line and, on most kernels, a ``full`` line of the same shape, with
+    ``total`` in microseconds. Returns None for an empty text, which is
+    what a kernel without PSI (or booted with ``psi=0``) leaves.
+    """
+    lines: dict[str, dict[str, float]] = {}
+    for line in text.splitlines():
+        kind, _, rest = line.partition(" ")
+        values: dict[str, float] = {}
+        for item in rest.split():
+            key, _, value = item.partition("=")
+            try:
+                values[key] = float(value)
+            except ValueError:
+                continue
+        if kind in ("some", "full") and {"avg10", "avg60", "avg300", "total"} <= set(values):
+            lines[kind] = values
+    some = lines.get("some")
+    if some is None:
+        return None
+    full = lines.get("full")
+    return Pressure(
+        some_avg10=some["avg10"],
+        some_avg60=some["avg60"],
+        some_avg300=some["avg300"],
+        some_total=some["total"] / 1e6,
+        full_avg10=full["avg10"] if full else None,
+        full_avg60=full["avg60"] if full else None,
+        full_avg300=full["avg300"] if full else None,
+        full_total=full["total"] / 1e6 if full else None,
     )
 
 
@@ -675,6 +822,19 @@ def _linux_limits(pid: int, proc: psutil.Process) -> MemoryLimits:
     return MemoryLimits(address_space=rlimit(proc, "RLIMIT_AS"), oom_score=oom_score)
 
 
+def parse_schedstat(text: str) -> tuple[float, float, int] | None:
+    """``/proc/<pid>/task/<tid>/schedstat``: (seconds on a CPU, seconds waiting, timeslices).
+
+    The file is three numbers: nanoseconds run, nanoseconds spent runnable
+    on a run queue without a CPU, and how many times the thread was put
+    on a CPU. None for anything else.
+    """
+    fields = text.split()
+    if len(fields) < 3 or not all(f.isdigit() for f in fields[:3]):
+        return None
+    return int(fields[0]) / 1e9, int(fields[1]) / 1e9, int(fields[2])
+
+
 def _linux_threads(pid: int, syscalls: bool = True) -> dict[int, ThreadStat]:
     try:
         names = os.listdir(f"/proc/{pid}/task")
@@ -706,6 +866,13 @@ def _linux_threads(pid: int, syscalls: bool = True) -> dict[int, ThreadStat]:
                 syscalls = False
             except OSError:
                 pass
+        # The one other file read per thread. It is missing on kernels
+        # built without CONFIG_SCHED_INFO, and the thread may be gone.
+        try:
+            with open(f"/proc/{pid}/task/{tid}/schedstat") as f:
+                sched = parse_schedstat(f.read())
+        except OSError:
+            sched = None
         out[tid] = ThreadStat(
             tid=tid,
             name=raw[lparen + 1 : rparen],
@@ -713,6 +880,8 @@ def _linux_threads(pid: int, syscalls: bool = True) -> dict[int, ThreadStat]:
             utime=int(fields[11]) / _CLK_TCK,
             stime=int(fields[12]) / _CLK_TCK,
             syscall=syscall,
+            sched_wait=sched[1] if sched else None,
+            timeslices=sched[2] if sched else -1,
         )
     return out
 
@@ -725,12 +894,15 @@ _kernel32: Any = None
 def _windows_thread_name(tid: int) -> str:
     """The name set through ``SetThreadDescription``, which threading uses."""
     global _kernel32
+    if sys.platform != "win32":
+        # Spelled out so type checkers know ctypes.WinDLL exists below.
+        return ""
     try:
         import ctypes
         from ctypes import wintypes
 
         if _kernel32 is None:
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)  # ty: ignore[unresolved-attribute]
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
             k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
             k32.OpenThread.restype = wintypes.HANDLE
             k32.GetThreadDescription.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.LPWSTR))

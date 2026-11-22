@@ -53,7 +53,35 @@ async def main():
         list(range(10_000))  # churn some objects so gen0 collections happen
 
 
+#: Run by --gc-heavy in a thread and by --subinterpreter in a sub-interpreter:
+#: reference cycles in a tight loop, so the young generation collects far
+#: more often than its history ring holds between two snapshots.
+CHURN = """
+import time
+
+class Node:
+    def __init__(self):
+        self.ref = self
+
+while True:
+    for _ in range(5_000):
+        Node()
+    time.sleep(0.001)
+"""
+
+
+def churn():
+    exec(CHURN, {"__name__": "churn"})
+
+
 if __name__ == "__main__":
+    if "--gc-heavy" in sys.argv:
+        threading.Thread(target=churn, name="churn", daemon=True).start()
+    if "--subinterpreter" in sys.argv:
+        from concurrent import interpreters
+
+        interp = interpreters.create()
+        threading.Thread(target=interp.exec, args=(CHURN,), name="subinterp", daemon=True).start()
     if "--exit-after" in sys.argv:
         time.sleep(float(sys.argv[sys.argv.index("--exit-after") + 1]))
         sys.exit(3)
