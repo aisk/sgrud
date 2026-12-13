@@ -1,6 +1,6 @@
 [project]
 name = "sgrud"
-version = "0.2.0"
+version = "0.3.0"
 description = "Attach to a running CPython process and inspect memory, CPU, threads, asyncio tasks, stacks and GC with near-zero overhead"
 readme = "README.md"
 requires-python = ">=3.15"
