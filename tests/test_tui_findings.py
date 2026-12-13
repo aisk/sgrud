@@ -10,7 +10,8 @@ from textual.widgets import Static
 import sgrud.diagnose
 from sgrud import Monitor
 from sgrud.diagnose import Finding
-from sgrud.tui import KeyedTable, ReplayApp, SgrudApp, Summary, load_recording
+from sgrud.recording import load_recording
+from sgrud.tui import KeyedTable, ReplayApp, SgrudApp, Summary
 
 pytestmark = pytest.mark.asyncio
 

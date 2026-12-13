@@ -9,7 +9,8 @@ from textual.widgets import Static
 
 from sgrud.errors import SgrudError
 from sgrud.models import Snapshot, ThreadStatus
-from sgrud.tui import KeyedTable, ReplayApp, Summary, load_recording, run_replay
+from sgrud.recording import load_recording
+from sgrud.tui import KeyedTable, ReplayApp, Summary, run_replay
 
 
 def _line(snap: Snapshot) -> str:

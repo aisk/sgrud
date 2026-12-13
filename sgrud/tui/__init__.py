@@ -11,20 +11,18 @@ from __future__ import annotations
 from ..monitor import Monitor
 from .base import InspectorApp
 from .live import SgrudApp
-from .replay import Recording, ReplayApp, load_recording, run_replay
+from .replay import ReplayApp, run_replay
 from .widgets import FlameGraph, KeyedTable, StackPanel, Summary, ThreadFilter
 
 __all__ = [
     "FlameGraph",
     "InspectorApp",
     "KeyedTable",
-    "Recording",
     "ReplayApp",
     "SgrudApp",
     "StackPanel",
     "Summary",
     "ThreadFilter",
-    "load_recording",
     "run_replay",
     "run_tui",
 ]

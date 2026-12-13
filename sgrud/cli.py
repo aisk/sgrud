@@ -494,6 +494,14 @@ def _ps(args: argparse.Namespace) -> int:
     return 0
 
 
+def _without_memory(monitor: Monitor, what: str) -> bool:
+    """Say so and return True when ``what`` cannot work: the target's memory is unreadable."""
+    if monitor.limited is None:
+        return False
+    print(f"sgrud: {what} needs access to the target's memory. {monitor.limited}", file=sys.stderr)
+    return True
+
+
 def _dump(args: argparse.Namespace) -> int:
     if args.minidump and sys.platform != "win32":
         print("sgrud: --minidump is only available on Windows", file=sys.stderr)
@@ -508,16 +516,12 @@ def _dump(args: argparse.Namespace) -> int:
         children=not args.no_children,
         ipc=not args.no_ipc,
     )
-    try:
-        monitor = open_monitor(
-            args.target,
-            args.command_argv,
-            spawn=_child_to_stderr(),
-            native_frames=not args.no_native,
-        )
-    except SgrudError as e:
-        print(f"sgrud: {e}", file=sys.stderr)
-        return 1
+    monitor = open_monitor(
+        args.target,
+        args.command_argv,
+        spawn=_child_to_stderr(),
+        native_frames=not args.no_native,
+    )
     produced = 0
     _limited_banner(monitor)
     try:
@@ -582,28 +586,20 @@ def _profile(args: argparse.Namespace) -> int:
     from .export import Recorder, check_output
     from .sampler import Sampler
 
-    try:
-        if args.output:
-            # Check the arguments before attaching, but create the file (the
-            # binary format truncates it at once) only once there is
-            # something to write, so a failed attach keeps an old recording.
-            check_output(args.output, args.format, mode=args.mode, baseline=args.baseline)
-        monitor = open_monitor(
-            args.target,
-            args.command_argv,
-            spawn=_child_to_stderr(),
-            native_frames=not args.no_native,
-            opcodes=args.opcodes,
-        )
-    except SgrudError as e:
-        print(f"sgrud: {e}", file=sys.stderr)
-        return 1
+    if args.output:
+        # Check the arguments before attaching, but create the file (the
+        # binary format truncates it at once) only once there is
+        # something to write, so a failed attach keeps an old recording.
+        check_output(args.output, args.format, mode=args.mode, baseline=args.baseline)
+    monitor = open_monitor(
+        args.target,
+        args.command_argv,
+        spawn=_child_to_stderr(),
+        native_frames=not args.no_native,
+        opcodes=args.opcodes,
+    )
     with monitor:
-        if monitor.limited is not None:
-            print(
-                f"sgrud: profiling needs access to the target's memory. {monitor.limited}",
-                file=sys.stderr,
-            )
+        if _without_memory(monitor, "profiling"):
             return 1
         recorders = []
         if args.output:
@@ -712,11 +708,7 @@ def _probe(args: argparse.Namespace) -> int:
     try:
         monitor = open_monitor(args.target, args.command_argv, spawn=_child_to_stderr())
         with monitor:
-            if monitor.limited is not None:
-                print(
-                    f"sgrud: probing needs access to the target's memory. {monitor.limited}",
-                    file=sys.stderr,
-                )
+            if _without_memory(monitor, "probing"):
                 return 1
             result = monitor.probe(
                 types=types,
@@ -734,9 +726,6 @@ def _probe(args: argparse.Namespace) -> int:
     except ProcessExited as e:
         note = _exit_note(monitor) if monitor is not None else None
         print(f"sgrud: {note or e}", file=sys.stderr)
-        return 1
-    except SgrudError as e:
-        print(f"sgrud: {e}", file=sys.stderr)
         return 1
     if after is not None:
         growth = diff_types(result, after)
@@ -802,13 +791,9 @@ def collect(
 def _diagnose(args: argparse.Namespace) -> int:
     from .diagnose import diagnose, format_findings
 
-    try:
-        monitor = open_monitor(
-            args.target, args.command_argv, spawn=_child_to_stderr(), native_frames=False
-        )
-    except SgrudError as e:
-        print(f"sgrud: {e}", file=sys.stderr)
-        return 1
+    monitor = open_monitor(
+        args.target, args.command_argv, spawn=_child_to_stderr(), native_frames=False
+    )
     with monitor:
         _limited_banner(monitor)
         if not args.json:
@@ -865,11 +850,7 @@ def _watch(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 1
-    try:
-        monitor = open_monitor(args.target, args.command_argv, spawn=_child_to_stderr())
-    except SgrudError as e:
-        print(f"sgrud: {e}", file=sys.stderr)
-        return 1
+    monitor = open_monitor(args.target, args.command_argv, spawn=_child_to_stderr())
     writer = CaptureWriter(
         args.out,
         monitor,
@@ -908,14 +889,8 @@ def _watch(args: argparse.Namespace) -> int:
 
 
 def _replay(args: argparse.Namespace) -> int:
-    import importlib
+    from .tui import run_replay
 
-    # Looked up at run time: the terminal interface is imported only when
-    # needed, like for the other commands, and older builds lack replay.
-    run_replay = getattr(importlib.import_module(f"{_pkg}.tui"), "run_replay", None)
-    if run_replay is None:
-        print("sgrud: replay is not available in this version", file=sys.stderr)
-        return 1
     return run_replay(args.file, speed=args.speed)
 
 
@@ -957,11 +932,7 @@ def _metrics(args: argparse.Namespace) -> int:
     from .metrics import MetricsServer, render
     from .watch import WINDOW
 
-    try:
-        monitor = open_monitor(args.target, args.command_argv, spawn=_child_to_stderr())
-    except SgrudError as e:
-        print(f"sgrud: {e}", file=sys.stderr)
-        return 1
+    monitor = open_monitor(args.target, args.command_argv, spawn=_child_to_stderr())
     with monitor:
         _limited_banner(monitor)
         if args.once:
@@ -1026,11 +997,7 @@ def _top(args: argparse.Namespace) -> int:
         # The server owns the child for the whole run and has no screen of
         # its own to hold, so the child keeps the server's terminal.
         spawn = {}
-    try:
-        monitor = open_monitor(args.target, command, spawn=spawn, native_frames=not args.no_native)
-    except SgrudError as e:
-        print(f"sgrud: {e}", file=sys.stderr)
-        return 1
+    monitor = open_monitor(args.target, command, spawn=spawn, native_frames=not args.no_native)
     if args.web:
         return web.serve(monitor, args)
     return run_tui(
