@@ -12,7 +12,6 @@ scrapes ``/metrics`` can keep an eye on the target.
 from __future__ import annotations
 
 import math
-import os
 import threading
 from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -51,7 +50,8 @@ def render(snap: Snapshot, findings: Sequence[Finding] = ()) -> str:
     """The snapshot in the Prometheus text exposition format."""
     pid = str(snap.process.pid)
     labels = f'pid="{pid}"'
-    exe = os.path.basename(snap.process.exe)
+    # Either separator: a recording made on Windows may be rendered elsewhere.
+    exe = snap.process.exe.replace("\\", "/").rsplit("/", 1)[-1]
     lines = [
         "# HELP sgrud_target_info The inspected process.",
         "# TYPE sgrud_target_info gauge",

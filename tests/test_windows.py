@@ -70,7 +70,8 @@ def test_system_threads_report_state_wait_reason_and_switches():
 
 def test_priority_and_commit():
     p = winapi.priority(os.getpid())
-    assert p is not None and p.priority_class == "normal"
+    # CI runners may start jobs below normal priority.
+    assert p is not None and p.priority_class in winapi._PRIORITY_CLASSES.values()
     assert 1 <= p.memory_priority <= 5
     commit = winapi.system_commit()
     assert commit is not None and 0 < commit.total <= commit.limit
