@@ -5,9 +5,9 @@ import json
 import pytest
 
 from sgrud.diagnose import Finding
+from sgrud.figures import METRICS
 from sgrud.models import IPC, GCGeneration, Memory, Process, Snapshot
 from sgrud.watch import (
-    METRICS,
     CaptureWriter,
     ConditionError,
     Trigger,

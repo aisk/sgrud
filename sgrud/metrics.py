@@ -1,7 +1,7 @@
 """Serve a target's figures in the Prometheus text format.
 
 :func:`render` turns a snapshot (and the findings over the recent ones)
-into the exposition format: every :data:`sgrud.watch.METRICS` figure the
+into the exposition format: every :data:`sgrud.figures.METRICS` figure the
 snapshot has, named ``sgrud_<metric>`` with its unit as a suffix, plus
 the findings by severity and code. :class:`MetricsServer` serves the
 latest rendering over HTTP from a thread of its own, so Prometheus, an
@@ -17,9 +17,9 @@ from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .diagnose import CODES, SEVERITIES, Finding
+from .figures import METRICS
 from .format import exe_name
 from .models import Snapshot
-from .watch import METRICS
 
 #: The suffix each unit gets, so ``rss`` becomes ``sgrud_rss_bytes``.
 _SUFFIXES = {
