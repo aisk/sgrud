@@ -17,6 +17,7 @@ sgrud diagnose PID            watch for 5 s and report what stands out
 sgrud watch PID --when EXPR   capture evidence whenever a condition holds
 sgrud replay FILE             replay recorded snapshots in the terminal interface
 sgrud diff A [B]              compare two recorded snapshots
+sgrud metrics PID             serve the target's figures to Prometheus
 """
 
 from __future__ import annotations
@@ -73,6 +74,7 @@ COMMANDS = (
     "watch",
     "replay",
     "diff",
+    "metrics",
 )
 
 
@@ -104,7 +106,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {_version()}")
     sub = parser.add_subparsers(
-        dest="command", metavar="{ps,dump,profile,probe,diagnose,watch,replay,diff}"
+        dest="command", metavar="{ps,dump,profile,probe,diagnose,watch,replay,diff,metrics}"
     )
 
     # The default command. No help text keeps it out of the listing, since
@@ -358,6 +360,29 @@ def build_parser() -> argparse.ArgumentParser:
     diff.add_argument("before", metavar="A", help="a recording")
     diff.add_argument("after", metavar="B", nargs="?", help="a second recording")
     diff.add_argument("--json", action="store_true", help="emit the changes as JSON")
+
+    metrics = sub.add_parser(
+        "metrics",
+        help="serve the target's figures to Prometheus",
+        description="Take a snapshot every interval and serve its figures, named "
+        "sgrud_<metric> after the `watch` metrics, and the current diagnose findings at "
+        "http://HOST:PORT/metrics in the Prometheus text format, until the target exits.",
+    )
+    _add_target(metrics)
+    metrics.add_argument(
+        "--host", default="127.0.0.1", help="address to serve on (default 127.0.0.1)"
+    )
+    metrics.add_argument("--port", type=int, default=9464, help="port to serve on (default 9464)")
+    metrics.add_argument(
+        "-n",
+        "--interval",
+        type=_positive,
+        default=5.0,
+        help="seconds between snapshots (default 5)",
+    )
+    metrics.add_argument(
+        "--once", action="store_true", help="print one exposition to stdout instead of serving"
+    )
     return parser
 
 
@@ -925,6 +950,51 @@ def _diff(args: argparse.Namespace) -> int:
     return 0
 
 
+def _metrics(args: argparse.Namespace) -> int:
+    from collections import deque
+
+    from .diagnose import diagnose
+    from .metrics import MetricsServer, render
+    from .watch import WINDOW
+
+    try:
+        monitor = open_monitor(args.target, args.command_argv, spawn=_child_to_stderr())
+    except SgrudError as e:
+        print(f"sgrud: {e}", file=sys.stderr)
+        return 1
+    with monitor:
+        _limited_banner(monitor)
+        if args.once:
+            monitor.snapshot(stacks=False, tasks=False, children=False, ipc=False)
+            time.sleep(0.1)
+            snap = monitor.snapshot()
+            print(render(snap, diagnose([snap])), end="")
+            return 0
+        try:
+            server = MetricsServer(args.host, args.port)
+        except OSError as e:
+            print(f"sgrud: cannot serve on {args.host}:{args.port}: {e}", file=sys.stderr)
+            return 1
+        host, port = server.address
+        print(
+            f"sgrud: serving pid {monitor.pid} at http://{host}:{port}/metrics",
+            file=sys.stderr,
+            flush=True,
+        )
+        recent: deque[Snapshot] = deque(maxlen=WINDOW)
+        try:
+            for snap in monitor.stream(args.interval):
+                recent.append(snap)
+                server.update(render(snap, diagnose(recent)))
+        except ProcessExited as e:
+            print(f"sgrud: {_exit_note(monitor) or e}", file=sys.stderr)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            server.close()
+    return 0
+
+
 def _top(args: argparse.Namespace) -> int:
     from .export import check_output
     from .tui import run_tui
@@ -987,6 +1057,7 @@ HANDLERS = {
     "watch": _watch,
     "replay": _replay,
     "diff": _diff,
+    "metrics": _metrics,
 }
 
 

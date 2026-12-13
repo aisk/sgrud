@@ -1,11 +1,14 @@
-"""sgrud diff and the Windows figures on synthetic snapshots, no target involved."""
+"""sgrud diff and sgrud metrics on synthetic snapshots, no target involved."""
 
 import dataclasses
 import json
+import urllib.request
 
 from sgrud.cli import main
+from sgrud.diagnose import Finding
 from sgrud.diff import diff_snapshots, format_diff
 from sgrud.format import format_snapshot
+from sgrud.metrics import MetricsServer, metric_name, render
 from sgrud.models import (
     IPC,
     Commit,
@@ -129,6 +132,33 @@ def test_diff_command_needs_two_snapshots(tmp_path, capsys):
     path.write_text(json.dumps(BEFORE.to_dict()))
     assert main(["diff", str(path)]) == 1
     assert "one snapshot" in capsys.readouterr().err
+
+
+def test_render_exposes_watch_metrics_and_findings():
+    findings = [
+        Finding("warning", "gc-time", "t", "d"),
+        Finding("info", "gc-time", "t", "d"),
+        Finding("info", "rss-growth", "t", "d"),
+    ]
+    text = render(AFTER, findings)
+    assert 'sgrud_rss_bytes{pid="42"} 157286400' in text
+    assert 'sgrud_cpu_percent{pid="42"} 5' in text
+    assert 'sgrud_findings{pid="42",severity="warning"} 1' in text
+    assert 'sgrud_findings{pid="42",severity="info"} 2' in text
+    assert 'sgrud_finding{pid="42",code="gc-time",severity="warning"} 1' in text
+    assert "sgrud_cpu_wait_percent" not in text  # not in the snapshot, not exposed
+    assert 'exe="python.exe"' in text
+    assert metric_name("io_read") == "sgrud_io_read_bytes_per_second"
+    assert text.endswith("\n")
+
+
+def test_metrics_server_serves_the_latest_text():
+    with MetricsServer("127.0.0.1", 0) as server:
+        server.update("sgrud_up 1\n")
+        host, port = server.address
+        with urllib.request.urlopen(f"http://{host}:{port}/metrics", timeout=5) as response:
+            assert response.read() == b"sgrud_up 1\n"
+            assert response.headers["Content-Type"].startswith("text/plain")
 
 
 WINDOWS_SNAPSHOT = Snapshot(
