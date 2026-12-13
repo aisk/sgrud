@@ -9,6 +9,7 @@ sgrud ps                      list the Python processes, --json for JSON
 sgrud dump PID                one text snapshot
 sgrud dump PID -n 0.5         keep printing snapshots every 0.5 s
 sgrud dump PID --json         JSON lines instead of text
+sgrud dump PID --minidump F   also write a Windows minidump for WinDbg or Visual Studio
 sgrud profile PID -d 5        sample stacks for 5 s and print the hottest functions
 sgrud profile PID -o out.html sample and write a flame graph (or .bin, .json, .pstats, ...)
 sgrud probe PID               run a script inside the target for gc thresholds and type counts
@@ -61,7 +62,16 @@ def _add_sections(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--no-native", action="store_true", help="hide <native> marker frames")
 
 
-COMMANDS = ("top", "ps", "dump", "profile", "probe", "diagnose", "watch", "replay")
+COMMANDS = (
+    "top",
+    "ps",
+    "dump",
+    "profile",
+    "probe",
+    "diagnose",
+    "watch",
+    "replay",
+)
 
 
 def _add_mode(parser: argparse.ArgumentParser, help: str, default: str = "cpu") -> None:
@@ -145,6 +155,17 @@ def build_parser() -> argparse.ArgumentParser:
     dump.add_argument("-c", "--count", type=int, default=None, help="stop after N snapshots")
     dump.add_argument("--json", action="store_true", help="emit one JSON object per line")
     dump.add_argument("--max-frames", type=int, default=None, help="frames per thread to show")
+    dump.add_argument(
+        "--minidump",
+        metavar="FILE.dmp",
+        help="also write a minidump of the target for WinDbg or Visual Studio (Windows). The "
+        "kernel clones the process and the dump is written from the clone",
+    )
+    dump.add_argument(
+        "--full-memory",
+        action="store_true",
+        help="put every page in the minidump, not only private memory, stacks and modules",
+    )
 
     profile = sub.add_parser("profile", help="sample stacks and print the hottest functions")
     _add_target(profile)
@@ -434,6 +455,12 @@ def _ps(args: argparse.Namespace) -> int:
 
 
 def _dump(args: argparse.Namespace) -> int:
+    if args.minidump and sys.platform != "win32":
+        print("sgrud: --minidump is only available on Windows", file=sys.stderr)
+        return 1
+    if args.full_memory and not args.minidump:
+        print("sgrud: --full-memory goes with --minidump", file=sys.stderr)
+        return 1
     sections = dict(
         stacks=not args.no_stacks,
         tasks=not args.no_tasks,
@@ -455,6 +482,19 @@ def _dump(args: argparse.Namespace) -> int:
     _limited_banner(monitor)
     try:
         with monitor:
+            if args.minidump:
+                from .winapi import write_minidump
+
+                try:
+                    size = write_minidump(monitor.pid, args.minidump, full_memory=args.full_memory)
+                except OSError as e:
+                    print(f"sgrud: cannot write the minidump: {e}", file=sys.stderr)
+                    return 1
+                print(
+                    f"sgrud: minidump of pid {monitor.pid} written to {args.minidump}, "
+                    f"{size:,} bytes",
+                    file=sys.stderr,
+                )
             if args.interval is None:
                 # A second sample a moment later gives meaningful CPU, page
                 # fault and GC rates.

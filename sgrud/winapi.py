@@ -1,7 +1,8 @@
 """What Windows reports about a process beyond psutil, through ctypes.
 
-Every function here reads the target from outside, without suspending it.
-The sources and what they cost:
+Every function here reads the target from outside, without suspending it,
+except :func:`write_minidump`, which has the kernel clone the process and
+dumps the clone. The sources and what they cost:
 
 - ``NtQuerySystemInformation(SystemProcessInformation)``: every thread of
   every process with its scheduler state, wait reason, context switches
@@ -32,6 +33,7 @@ from __future__ import annotations
 
 import ctypes
 import os
+import platform
 import sys
 import threading
 from ctypes import wintypes
@@ -1095,6 +1097,146 @@ def wait_chain(tid: int) -> WaitChain | None:
     return WaitChain(nodes=chain, cycle=bool(cycle.value))
 
 
+# -- minidump -----------------------------------------------------------------
+
+# MINIDUMP_TYPE flags.
+_MINIDUMP_WITH_DATA_SEGS = 0x1
+_MINIDUMP_WITH_FULL_MEMORY = 0x2
+_MINIDUMP_WITH_HANDLE_DATA = 0x4
+_MINIDUMP_WITH_UNLOADED_MODULES = 0x20
+_MINIDUMP_WITH_INDIRECTLY_REFERENCED_MEMORY = 0x40
+_MINIDUMP_WITH_PROCESS_THREAD_DATA = 0x100
+_MINIDUMP_WITH_PRIVATE_READ_WRITE_MEMORY = 0x200
+_MINIDUMP_WITH_FULL_MEMORY_INFO = 0x800
+_MINIDUMP_WITH_THREAD_INFO = 0x1000
+
+# PssCaptureSnapshot flags: clone the address space, capture handles and
+# threads with their contexts, and do it in a breakaway clone process.
+_PSS_FLAGS = (
+    0x1  # PSS_CAPTURE_VA_CLONE
+    | 0x4  # PSS_CAPTURE_HANDLES
+    | 0x8  # PSS_CAPTURE_HANDLE_NAME_INFORMATION
+    | 0x10  # PSS_CAPTURE_HANDLE_BASIC_INFORMATION
+    | 0x20  # PSS_CAPTURE_HANDLE_TYPE_SPECIFIC_INFORMATION
+    | 0x40  # PSS_CAPTURE_HANDLE_TRACE
+    | 0x80  # PSS_CAPTURE_THREADS
+    | 0x100  # PSS_CAPTURE_THREAD_CONTEXT
+    | 0x200  # PSS_CAPTURE_THREAD_CONTEXT_EXTENDED
+    | 0x04000000  # PSS_CREATE_BREAKAWAY_OPTIONAL
+    | 0x08000000  # PSS_CREATE_BREAKAWAY
+    | 0x20000000  # PSS_CREATE_USE_VM_ALLOCATIONS
+    | 0x80000000  # PSS_CREATE_RELEASE_SECTION
+)
+_IS_PROCESS_SNAPSHOT_CALLBACK = 16
+_S_FALSE = 1
+
+
+class _MinidumpCallbackInput(ctypes.Structure):
+    # dbghelp packs its minidump structures on 4 bytes.
+    _pack_ = 4
+    _fields_ = (
+        ("ProcessId", wintypes.ULONG),
+        ("ProcessHandle", wintypes.HANDLE),
+        ("CallbackType", wintypes.ULONG),
+    )
+
+
+class _MinidumpCallbackInformation(ctypes.Structure):
+    _pack_ = 4
+    _fields_ = (("CallbackRoutine", ctypes.c_void_p), ("CallbackParam", ctypes.c_void_p))
+
+
+def _context_all() -> int:
+    """``CONTEXT_ALL`` for the machine's architecture."""
+    machine = platform.machine().lower()
+    if machine in ("arm64", "aarch64"):
+        return 0x0040001F
+    if machine in ("x86", "i386", "i686"):
+        return 0x0001003F
+    return 0x0010001F
+
+
+def write_minidump(pid: int, path: str, *, full_memory: bool = False) -> int:
+    """Write a minidump of ``pid`` to ``path`` for WinDbg or Visual Studio, return its size.
+
+    The kernel clones the process (``PssCaptureSnapshot``) and the dump is
+    written from the clone, so the target is paused only for as long as
+    the clone takes, not for the whole write. Without ``full_memory`` the
+    dump holds the private read-write memory (the Python heap among it),
+    thread stacks and contexts, handles and modules; with it every page.
+    Raises OSError with Windows' reason on failure.
+    """
+    if sys.platform != "win32":
+        raise OSError("minidumps are a Windows feature")
+    api = _get_api()
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    dbghelp = ctypes.WinDLL("dbghelp", use_last_error=True)
+    capture = k32.PssCaptureSnapshot
+    capture.restype = wintypes.DWORD
+    capture.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    )
+    free = k32.PssFreeSnapshot
+    free.restype = wintypes.DWORD
+    free.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
+    write = dbghelp.MiniDumpWriteDump
+    write.restype = wintypes.BOOL
+    write.argtypes = (
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        wintypes.HANDLE,
+        ctypes.c_int,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+        ctypes.POINTER(_MinidumpCallbackInformation),
+    )
+    dump_type = (
+        _MINIDUMP_WITH_DATA_SEGS
+        | _MINIDUMP_WITH_HANDLE_DATA
+        | _MINIDUMP_WITH_UNLOADED_MODULES
+        | _MINIDUMP_WITH_INDIRECTLY_REFERENCED_MEMORY
+        | _MINIDUMP_WITH_PROCESS_THREAD_DATA
+        | _MINIDUMP_WITH_FULL_MEMORY_INFO
+        | _MINIDUMP_WITH_THREAD_INFO
+    )
+    dump_type |= (
+        _MINIDUMP_WITH_FULL_MEMORY if full_memory else _MINIDUMP_WITH_PRIVATE_READ_WRITE_MEMORY
+    )
+
+    prototype = ctypes.WINFUNCTYPE(
+        wintypes.BOOL, ctypes.c_void_p, ctypes.POINTER(_MinidumpCallbackInput), ctypes.c_void_p
+    )
+
+    @prototype
+    def callback(param: Any, info: Any, output: Any) -> int:
+        # Tell dbghelp that the handle passed in is a snapshot, not a process.
+        if info and info.contents.CallbackType == _IS_PROCESS_SNAPSHOT_CALLBACK and output:
+            ctypes.c_long.from_address(output).value = _S_FALSE
+        return True
+
+    with _open_process(pid, _PROCESS_ALL_ACCESS) as process:
+        if not process:
+            raise ctypes.WinError(ctypes.get_last_error())
+        snapshot = wintypes.HANDLE()
+        error = capture(process.value, _PSS_FLAGS, _context_all(), ctypes.byref(snapshot))
+        if error:
+            raise ctypes.WinError(error)
+        try:
+            with open(path, "wb") as f:
+                import msvcrt
+
+                file_handle = msvcrt.get_osfhandle(f.fileno())
+                info = _MinidumpCallbackInformation(ctypes.cast(callback, ctypes.c_void_p), None)
+                if not write(snapshot, pid, file_handle, dump_type, None, None, ctypes.byref(info)):
+                    raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            free(api.GetCurrentProcess(), snapshot)
+    return os.path.getsize(path)
+
+
 __all__ = [
     "THREAD_STATES",
     "WAIT_REASONS",
@@ -1109,4 +1251,5 @@ __all__ = [
     "short_object_name",
     "system_commit",
     "wait_chain",
+    "write_minidump",
 ]

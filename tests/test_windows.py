@@ -172,6 +172,14 @@ def test_job_handles_find_a_job_this_process_created(idle_child):
         kernel32.CloseHandle(job)
 
 
+def test_minidump_of_an_idle_child(idle_child, tmp_path):
+    path = tmp_path / "child.dmp"
+    size = winapi.write_minidump(idle_child.pid, str(path))
+    assert size == path.stat().st_size > 0
+    assert path.read_bytes()[:4] == b"MDMP"
+    assert idle_child.poll() is None  # the child keeps running
+
+
 def test_process_stats_threads_carry_windows_state():
     stats = ProcessStats(os.getpid())
     try:
