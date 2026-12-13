@@ -40,6 +40,7 @@ from .models import (
 from .monitor import Monitor
 from .probe import ProbeResult, TypeCount, TypeGrowth, diff_types
 from .profile import HotspotRow, Hotspots, LineRow
+from .recording import Recording, load_recording
 from .sampler import Sampler
 from .watch import Condition, parse_condition, run_watch
 
@@ -73,6 +74,7 @@ __all__ = [
     "ProcessExited",
     "PythonProcess",
     "Recorder",
+    "Recording",
     "Sampler",
     "SgrudError",
     "SharedMapping",
@@ -85,6 +87,7 @@ __all__ = [
     "TypeGrowth",
     "diff_types",
     "find_pythons",
+    "load_recording",
     "parse_condition",
     "run_watch",
 ]

@@ -10,11 +10,9 @@ timestamps, scaled by the speed.
 
 from __future__ import annotations
 
-import json
 import sys
 import time
 from collections.abc import Sequence
-from dataclasses import dataclass
 from typing import ClassVar
 
 from rich.text import Text
@@ -22,51 +20,13 @@ from textual.binding import Binding
 
 from ..errors import SgrudError
 from ..models import Snapshot
+from ..recording import Recording, load_recording
 from .base import HISTORY, InspectorApp
 
 #: Bounds of the pause between two snapshots during playback, in seconds.
 MIN_STEP, MAX_STEP = 0.05, 10.0
 #: Playback speeds, cycled with + and -.
 MIN_SPEED, MAX_SPEED = 0.125, 64.0
-
-
-@dataclass(frozen=True, slots=True)
-class Recording:
-    """The snapshots of a recording file, in file order."""
-
-    path: str
-    snapshots: tuple[Snapshot, ...]
-    #: Lines that were not blank but held no readable snapshot.
-    skipped: int = 0
-
-
-def load_recording(path: str) -> Recording:
-    """Read a recording, skipping lines that hold no snapshot.
-
-    Raises SgrudError when the file cannot be read or holds no snapshot.
-    """
-    snapshots: list[Snapshot] = []
-    skipped = 0
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                    if not isinstance(data, dict):
-                        raise ValueError("not an object")
-                    snapshots.append(Snapshot.from_dict(data))
-                except ValueError:  # JSONDecodeError included
-                    skipped += 1
-    except OSError as e:
-        raise SgrudError(f"cannot read {path}: {e.strerror or e}") from e
-    if not snapshots:
-        what = f"{skipped} unreadable lines and no" if skipped else "no"
-        raise SgrudError(
-            f"{path} holds {what} snapshot; record one with `sgrud dump PID -n 1 --json > FILE`"
-        )
-    return Recording(path, tuple(snapshots), skipped)
 
 
 class ReplayApp(InspectorApp):
