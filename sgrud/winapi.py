@@ -32,6 +32,7 @@ platform: they raise :class:`OSError` there.
 from __future__ import annotations
 
 import ctypes
+import functools
 import os
 import platform
 import sys
@@ -448,6 +449,11 @@ class _Api:
     OpenThreadWaitChainSession: Any
     GetThreadWaitChain: Any
     RegisterWaitChainCOMCallback: Any
+    OpenThread: Any
+    GetThreadDescription: Any
+    LocalFree: Any
+    PssCaptureSnapshot: Any
+    PssFreeSnapshot: Any
 
     def __init__(self) -> None:
         if sys.platform != "win32":
@@ -477,6 +483,15 @@ class _Api:
             bool_,
             dword,
         )
+        self.OpenThread = sig(k32.OpenThread, handle, dword, bool_, dword)
+        self.GetThreadDescription = sig(
+            k32.GetThreadDescription, ctypes.c_long, handle, ctypes.POINTER(wintypes.LPWSTR)
+        )
+        self.LocalFree = sig(k32.LocalFree, wintypes.HLOCAL, wintypes.HLOCAL)
+        self.PssCaptureSnapshot = sig(
+            k32.PssCaptureSnapshot, dword, handle, dword, dword, ctypes.POINTER(handle)
+        )
+        self.PssFreeSnapshot = sig(k32.PssFreeSnapshot, dword, handle, handle)
         self.GetPriorityClass = sig(k32.GetPriorityClass, dword, handle)
         self.GetProcessInformation = sig(
             k32.GetProcessInformation, bool_, handle, ctypes.c_int, ctypes.c_void_p, dword
@@ -534,6 +549,35 @@ class _Api:
         )
         self.RegisterWaitChainCOMCallback = sig(
             advapi.RegisterWaitChainCOMCallback, None, ctypes.c_void_p, ctypes.c_void_p
+        )
+
+    @functools.cached_property
+    def MiniDumpWriteDump(self) -> Any:
+        """dbghelp's writer, loaded only when a minidump is written."""
+        if sys.platform != "win32":
+            raise OSError("the Windows API is only available on Windows")
+        fn = ctypes.WinDLL("dbghelp", use_last_error=True).MiniDumpWriteDump
+        fn.restype = wintypes.BOOL
+        fn.argtypes = (
+            wintypes.HANDLE,
+            wintypes.DWORD,
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_MinidumpCallbackInformation),
+        )
+        return fn
+
+    @functools.cached_property
+    def com_wait_callbacks(self) -> tuple[int, int]:
+        """ole32's ``CoGetCallState`` and ``CoGetActivationState``, for COM wait chains."""
+        if sys.platform != "win32":
+            raise OSError("the Windows API is only available on Windows")
+        ole32 = ctypes.WinDLL("ole32")
+        return (
+            ctypes.cast(ole32.CoGetCallState, ctypes.c_void_p).value or 0,
+            ctypes.cast(ole32.CoGetActivationState, ctypes.c_void_p).value or 0,
         )
 
 
@@ -655,6 +699,24 @@ class SystemThreads:
             if not spi.NextEntryOffset:
                 return None
             offset += spi.NextEntryOffset
+
+
+_THREAD_QUERY_LIMITED_INFORMATION = 0x0800
+
+
+def thread_name(tid: int) -> str:
+    """The name set through ``SetThreadDescription``, which threading uses, "" for none."""
+    api = _get_api()
+    with _Handle(api.OpenThread(_THREAD_QUERY_LIMITED_INFORMATION, False, tid)) as thread:
+        if not thread:
+            return ""
+        buf = wintypes.LPWSTR()
+        if api.GetThreadDescription(thread.value, ctypes.byref(buf)) < 0:
+            return ""
+        try:
+            return buf.value or ""
+        finally:
+            api.LocalFree(ctypes.cast(buf, ctypes.c_void_p))
 
 
 # -- priority -----------------------------------------------------------------
@@ -1045,11 +1107,7 @@ def _session() -> int | None:
         api = _get_api()
         try:
             # Lets the traversal follow COM calls into other processes.
-            ole32 = ctypes.WinDLL("ole32")
-            api.RegisterWaitChainCOMCallback(
-                ctypes.cast(ole32.CoGetCallState, ctypes.c_void_p),
-                ctypes.cast(ole32.CoGetActivationState, ctypes.c_void_p),
-            )
+            api.RegisterWaitChainCOMCallback(*api.com_wait_callbacks)
         except OSError, AttributeError:
             pass
         _wct_session = api.OpenThreadWaitChainSession(0, None) or 0
@@ -1169,30 +1227,7 @@ def write_minidump(pid: int, path: str, *, full_memory: bool = False) -> int:
     if sys.platform != "win32":
         raise OSError("minidumps are a Windows feature")
     api = _get_api()
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    dbghelp = ctypes.WinDLL("dbghelp", use_last_error=True)
-    capture = k32.PssCaptureSnapshot
-    capture.restype = wintypes.DWORD
-    capture.argtypes = (
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.DWORD,
-        ctypes.POINTER(wintypes.HANDLE),
-    )
-    free = k32.PssFreeSnapshot
-    free.restype = wintypes.DWORD
-    free.argtypes = (wintypes.HANDLE, wintypes.HANDLE)
-    write = dbghelp.MiniDumpWriteDump
-    write.restype = wintypes.BOOL
-    write.argtypes = (
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.HANDLE,
-        ctypes.c_int,
-        ctypes.c_void_p,
-        ctypes.c_void_p,
-        ctypes.POINTER(_MinidumpCallbackInformation),
-    )
+    write = api.MiniDumpWriteDump
     dump_type = (
         _MINIDUMP_WITH_DATA_SEGS
         | _MINIDUMP_WITH_HANDLE_DATA
@@ -1221,7 +1256,9 @@ def write_minidump(pid: int, path: str, *, full_memory: bool = False) -> int:
         if not process:
             raise ctypes.WinError(ctypes.get_last_error())
         snapshot = wintypes.HANDLE()
-        error = capture(process.value, _PSS_FLAGS, _context_all(), ctypes.byref(snapshot))
+        error = api.PssCaptureSnapshot(
+            process.value, _PSS_FLAGS, _context_all(), ctypes.byref(snapshot)
+        )
         if error:
             raise ctypes.WinError(error)
         try:
@@ -1233,7 +1270,7 @@ def write_minidump(pid: int, path: str, *, full_memory: bool = False) -> int:
                 if not write(snapshot, pid, file_handle, dump_type, None, None, ctypes.byref(info)):
                     raise ctypes.WinError(ctypes.get_last_error())
         finally:
-            free(api.GetCurrentProcess(), snapshot)
+            api.PssFreeSnapshot(api.GetCurrentProcess(), snapshot)
     return os.path.getsize(path)
 
 
@@ -1250,6 +1287,7 @@ __all__ = [
     "priority",
     "short_object_name",
     "system_commit",
+    "thread_name",
     "wait_chain",
     "write_minidump",
 ]

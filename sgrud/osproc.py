@@ -1127,44 +1127,7 @@ def _guarded(fn: Callable[[], Any]) -> Any:
         return None
 
 
-_kernel32: Any = None
-
-
 def _windows_thread_name(tid: int) -> str:
-    """The name set through ``SetThreadDescription``, which threading uses."""
-    global _kernel32
-    if sys.platform != "win32":
-        # Spelled out so type checkers know ctypes.WinDLL exists below.
-        return ""
-    try:
-        import ctypes
-        from ctypes import wintypes
+    from .winapi import thread_name
 
-        if _kernel32 is None:
-            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            k32.OpenThread.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-            k32.OpenThread.restype = wintypes.HANDLE
-            k32.GetThreadDescription.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.LPWSTR))
-            k32.GetThreadDescription.restype = ctypes.c_long  # HRESULT
-            k32.LocalFree.argtypes = (wintypes.HLOCAL,)
-            k32.LocalFree.restype = wintypes.HLOCAL
-            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
-            k32.CloseHandle.restype = wintypes.BOOL
-            _kernel32 = k32
-        k32 = _kernel32
-        thread_query_limited_information = 0x0800
-        handle = k32.OpenThread(thread_query_limited_information, False, tid)
-        if not handle:
-            return ""
-        try:
-            buf = wintypes.LPWSTR()
-            if k32.GetThreadDescription(handle, ctypes.byref(buf)) < 0:
-                return ""
-            try:
-                return buf.value or ""
-            finally:
-                k32.LocalFree(ctypes.cast(buf, ctypes.c_void_p))
-        finally:
-            k32.CloseHandle(handle)
-    except OSError, AttributeError, ValueError:
-        return ""
+    return _guarded(lambda: thread_name(tid)) or ""
