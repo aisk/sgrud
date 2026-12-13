@@ -239,9 +239,16 @@ def test_sampler_exception_mode_sees_handlers(monitor):
 
 
 def test_raw_samples_convert_and_count_reads(monitor):
-    sample = monitor.sample()
-    stacks = sample.stacks()
-    assert any(frames and frames[0].funcname == "busy_loop" for _, _, frames in stacks.values())
+    # A cpu sample holds only threads on a CPU at that instant, and the busy
+    # loop sleeps briefly between rounds, so one read can miss it.
+    for _ in range(50):
+        sample = monitor.sample()
+        stacks = sample.stacks()
+        if any(frames and frames[0].funcname == "busy_loop" for _, _, frames in stacks.values()):
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("no cpu sample caught busy_loop on a CPU")
     with pytest.raises(ValueError):
         sample.tasks()
     tasks = monitor.sample("async")
