@@ -24,6 +24,11 @@ class Recording:
     skipped: int = 0
 
 
+def snapshot_json(snap: Snapshot) -> str:
+    """``snap`` as one line of a recording. Raises ValueError on a NaN or infinity."""
+    return json.dumps(snap.to_dict(), default=str, allow_nan=False)
+
+
 def load_recording(path: str) -> Recording:
     """Read a recording, skipping lines that hold no snapshot.
 

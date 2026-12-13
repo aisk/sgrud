@@ -38,6 +38,7 @@ from .diagnose import CODES, SEVERITIES, Finding, diagnose, format_findings, sev
 from .errors import SgrudError
 from .format import format_snapshot, human_bytes
 from .models import Snapshot, ThreadStatus
+from .recording import snapshot_json
 
 if TYPE_CHECKING:
     from .monitor import Monitor
@@ -431,11 +432,6 @@ def run_watch(
 # -- writing captures -----------------------------------------------------
 
 
-def snapshot_json(snap: Snapshot) -> str:
-    """A snapshot as strict JSON: no NaN or infinity, which most parsers reject."""
-    return json.dumps(snap.to_dict(), default=str, allow_nan=False)
-
-
 class CaptureWriter:
     """Writes each trigger's evidence into a directory of its own under ``out``.
 
@@ -542,5 +538,4 @@ __all__ = [
     "parse_duration",
     "parse_size",
     "run_watch",
-    "snapshot_json",
 ]

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import os
 import zlib
 from collections.abc import Hashable, Iterable, Sequence
 from dataclasses import dataclass
@@ -21,7 +20,7 @@ from textual.widget import Widget
 from textual.widgets import DataTable, Input, Select, Static
 
 from ..errors import ProcessExited
-from ..format import human_bytes, human_duration, percent, short_path
+from ..format import exe_name, human_bytes, human_duration, percent, short_path
 from ..models import Snapshot
 from ..profile import CallNode
 
@@ -70,7 +69,7 @@ class Summary(Static):
         m = p.memory
         text = Text(no_wrap=True, overflow="ellipsis")
         text.append(f" pid {p.pid} ", "bold")
-        text.append(os.path.basename(p.exe) or "?")
+        text.append(exe_name(p.exe) or "?")
         text.append(f"  up {human_duration(p.uptime)}")
         text.append(f"  cpu {percent(p.cpu_percent).strip()}%", "cyan")
         text.append(f"  rss {human_bytes(m.rss)}", "magenta")

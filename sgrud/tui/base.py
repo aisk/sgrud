@@ -11,7 +11,6 @@ probes, process switching, the child's output), and
 from __future__ import annotations
 
 import itertools
-import json
 import os
 import time
 from collections import deque
@@ -55,8 +54,9 @@ from ..format import (
     percent,
     short_path,
 )
-from ..models import GCCollection, Snapshot, Task, Thread, ThreadStatus
+from ..models import GCCollection, Snapshot, Task, Thread, ThreadStatus, leaf_frame
 from ..profile import Hotspots
+from ..recording import snapshot_json
 from ..sampler import Sampler
 
 if TYPE_CHECKING:
@@ -156,9 +156,9 @@ def _syscall_note(t: Thread, snap: Snapshot) -> str:
 
 
 def _top_frame(frames) -> str:
-    for f in frames:
-        if not f.synthetic:
-            return f"{f.funcname}  {short_path(f.filename)}:{f.lineno}"
+    leaf = leaf_frame(frames)
+    if leaf is not None:
+        return f"{leaf.funcname}  {short_path(leaf.filename)}:{leaf.lineno}"
     return frames[0].funcname if frames else ""
 
 
@@ -662,7 +662,7 @@ class InspectorApp(App[int]):
             self.notify("No snapshot to save yet", severity="warning")
             return
         try:
-            data = json.dumps(snap.to_dict(), allow_nan=False)
+            data = snapshot_json(snap)
         except ValueError as e:
             self.notify(f"Cannot save the snapshot as JSON: {e}", severity="error")
             return

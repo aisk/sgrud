@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-import os
 from collections.abc import Iterable, Mapping, Sequence
 from typing import TYPE_CHECKING
 
@@ -25,6 +24,14 @@ from .probe import ProbeResult, TypeGrowth
 if TYPE_CHECKING:
     # sgrud.profile imports this module.
     from .profile import LineRow
+
+
+def exe_name(path: str) -> str:
+    """The file name of an executable path, from Windows or POSIX alike.
+
+    A recording made on one system may be shown on another.
+    """
+    return path.replace("\\", "/").rsplit("/", 1)[-1]
 
 
 def human_bytes(n: int) -> str:
@@ -480,7 +487,7 @@ def format_snapshot(
 ) -> str:
     p = snap.process
     lines = [
-        f"pid {p.pid}  {os.path.basename(p.exe) or '?'}  {' '.join(p.cmdline)[:80]}",
+        f"pid {p.pid}  {exe_name(p.exe) or '?'}  {' '.join(p.cmdline)[:80]}",
         f"state={p.state} threads={p.num_threads} uptime={human_duration(p.uptime)} "
         f"cpu={percent(p.cpu_percent)}%  utime={p.user_time:.2f}s stime={p.system_time:.2f}s",
         *format_memory(p),

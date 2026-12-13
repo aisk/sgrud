@@ -17,6 +17,7 @@ from collections.abc import Sequence
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from .diagnose import CODES, SEVERITIES, Finding
+from .format import exe_name
 from .models import Snapshot
 from .watch import METRICS
 
@@ -50,8 +51,7 @@ def render(snap: Snapshot, findings: Sequence[Finding] = ()) -> str:
     """The snapshot in the Prometheus text exposition format."""
     pid = str(snap.process.pid)
     labels = f'pid="{pid}"'
-    # Either separator: a recording made on Windows may be rendered elsewhere.
-    exe = snap.process.exe.replace("\\", "/").rsplit("/", 1)[-1]
+    exe = exe_name(snap.process.exe)
     lines = [
         "# HELP sgrud_target_info The inspected process.",
         "# TYPE sgrud_target_info gauge",

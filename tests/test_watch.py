@@ -228,7 +228,7 @@ def test_capture_writer_writes_strict_json_text_and_findings(tmp_path):
 
 
 def test_snapshot_json_refuses_nan():
-    from sgrud.watch import snapshot_json
+    from sgrud.recording import snapshot_json
 
     with pytest.raises(ValueError):
         snapshot_json(snap(cpu=float("nan")))

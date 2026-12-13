@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
 from .format import human_bytes, human_duration, short_path
-from .models import Frame, Snapshot, Thread, ThreadStatus
+from .models import Frame, Snapshot, Thread, ThreadStatus, leaf_frame
 
 if TYPE_CHECKING:
     from .profile import Hotspots
@@ -166,14 +166,6 @@ def _where(f: Frame) -> str:
     return f"{f.funcname} ({short_path(f.filename)}:{f.lineno})"
 
 
-def _leaf(frames: Sequence[Frame]) -> Frame | None:
-    """The innermost frame with a line, past ``<native>`` and ``<GC>`` markers."""
-    for f in frames:
-        if not f.synthetic:
-            return f
-    return None
-
-
 def _label(t: Thread) -> str:
     return f"thread {t.tid}" + (f" ({t.name})" if t.name else "")
 
@@ -257,7 +249,7 @@ def _loop_state(frames: Sequence[Frame]) -> tuple[str, Frame | None, Frame | Non
         if _method(f) == "_run" and _in(f, "asyncio/events.py"):
             callback = [g for g in inner[:i] if not g.synthetic]
             entry = callback[-1] if callback else None
-            return "callback", entry, _leaf(inner[:i])
+            return "callback", entry, leaf_frame(inner[:i])
         if any(_in(f, m) for m in _SELECTOR_FILES):
             return "select", None, None
     return "", None, None
@@ -426,7 +418,7 @@ LOCK_OBJECTS: frozenset[str] = frozenset({"critical-section", "mutex"})
 
 
 def _idle_wait(t: Thread) -> bool:
-    leaf = _leaf(t.frames)
+    leaf = leaf_frame(t.frames)
     if leaf is None:
         return True  # no Python code running at all
     if any(_in(f, m) and _method(f) == name for f in t.frames[:3] for m, name in IDLE_WAITS):
@@ -436,7 +428,7 @@ def _idle_wait(t: Thread) -> bool:
 
 def _in_lock(t: Thread) -> bool:
     """Whether the thread is corroborated to be acquiring a lock."""
-    leaf = _leaf(t.frames)
+    leaf = leaf_frame(t.frames)
     if leaf is not None and _in(leaf, "threading.py") and _method(leaf) in LOCK_ACQUIRES:
         return True
     if t.wait_chain is not None and t.wait_chain.nodes:
@@ -503,7 +495,7 @@ def _moved(hotspots: Hotspots | None, tid: int) -> bool:
 
 
 def _stuck_text(x: _Stuck) -> str:
-    leaf = _leaf(x.thread.frames)
+    leaf = leaf_frame(x.thread.frames)
     text = f"{_label(x.thread)} at {_where(leaf) if leaf else '?'}"
     if x.thread.syscall is not None:
         text += f" in {x.thread.syscall.describe()}"
@@ -525,7 +517,7 @@ def _wait_deadlock(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list
     others = sorted({n.pid for _, c in cycles for n in c.owners if n.pid and n.pid != pid})
     parts = []
     for t, chain in cycles:
-        leaf = _leaf(t.frames)
+        leaf = leaf_frame(t.frames)
         parts.append(f"{_label(t)} at {_where(leaf) if leaf else '?'} waits for {chain.describe()}")
     many = "s" if len(cycles) != 1 else ""
     detail = (

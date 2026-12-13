@@ -11,6 +11,7 @@ import dataclasses
 import enum
 import types
 import typing
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +66,11 @@ class Frame:
         return f"{self.funcname} ({self.filename}:{self.lineno})"
 
 
+def leaf_frame(frames: Sequence[Frame]) -> Frame | None:
+    """The innermost frame with a line, past ``<native>`` and ``<GC>`` markers."""
+    return next((f for f in frames if not f.synthetic), None)
+
+
 @dataclass(frozen=True, slots=True)
 class Thread:
     """An OS thread that belongs to the target interpreter."""
@@ -111,6 +117,11 @@ class Thread:
     @property
     def is_main(self) -> bool:
         return bool(self.status & ThreadStatus.MAIN_THREAD)
+
+    @property
+    def leaf(self) -> Frame | None:
+        """The innermost frame with a line, see :func:`leaf_frame`."""
+        return leaf_frame(self.frames)
 
 
 @dataclass(frozen=True, slots=True)

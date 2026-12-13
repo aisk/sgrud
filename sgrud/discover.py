@@ -29,7 +29,7 @@ from typing import Literal
 import psutil
 
 from .errors import AttachError, ProcessExited, SgrudError
-from .format import human_bytes, human_duration
+from .format import exe_name, human_bytes, human_duration
 
 type Access = Literal["full", "limited", "version-mismatch", "unknown"]
 
@@ -316,7 +316,7 @@ def access_label(p: PythonProcess) -> str:
 
 def short_command(p: PythonProcess) -> str:
     """The command line with the interpreter's path cut to its name, which says enough."""
-    return " ".join((os.path.basename(p.cmdline[0]), *p.cmdline[1:])) if p.cmdline else p.name
+    return " ".join((exe_name(p.cmdline[0]), *p.cmdline[1:])) if p.cmdline else p.name
 
 
 def format_processes(

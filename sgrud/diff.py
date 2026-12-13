@@ -15,7 +15,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
 from .format import human_bytes, human_duration, short_path
-from .models import Snapshot, Thread
+from .models import Snapshot, Thread, leaf_frame
 
 
 @dataclass(frozen=True, slots=True)
@@ -81,7 +81,7 @@ def _count(n: float) -> str:
 
 
 def _thread_label(t: Thread) -> str:
-    where = next((f for f in t.frames if not f.synthetic), None)
+    where = t.leaf
     text = f"[{t.tid}] {t.name}".rstrip()
     if where is not None:
         text += f" at {where.funcname} ({short_path(where.filename)}:{where.lineno})"
@@ -254,10 +254,8 @@ def diff_snapshots(before: Snapshot, after: Snapshot) -> list[Change]:
 
 def _task_where(frames: Sequence) -> str:
     """The coroutine a task is parked in, the key tasks are counted by."""
-    for f in frames:
-        if not f.synthetic:
-            return f"tasks in {f.funcname}"
-    return "tasks without frames"
+    leaf = leaf_frame(frames)
+    return f"tasks in {leaf.funcname}" if leaf is not None else "tasks without frames"
 
 
 def format_diff(before: Snapshot, after: Snapshot, changes: Sequence[Change]) -> str:
