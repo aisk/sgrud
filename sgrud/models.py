@@ -751,6 +751,28 @@ class IPC:
 
 
 @dataclass(frozen=True, slots=True)
+class Sections:
+    """Which optional parts of a snapshot are read, and shown.
+
+    ``flags()`` are the keyword arguments of :meth:`sgrud.Monitor.snapshot`
+    and :func:`sgrud.format.format_snapshot`.
+    """
+
+    stacks: bool = True
+    tasks: bool = True
+    gc: bool = True
+    children: bool = True
+    ipc: bool = True
+
+    def flags(self) -> dict[str, bool]:
+        return {f.name: getattr(self, f.name) for f in dataclasses.fields(self)}
+
+
+#: Every section, the default.
+ALL_SECTIONS = Sections()
+
+
+@dataclass(frozen=True, slots=True)
 class Snapshot:
     """A consistent-as-practical picture of the target at one instant."""
 

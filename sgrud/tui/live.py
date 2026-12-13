@@ -24,7 +24,7 @@ from textual.widgets import DataTable, RichLog, Static
 from ..errors import ProcessExited, SgrudError
 from ..export import Recorder
 from ..format import human_bytes, human_count, human_duration
-from ..models import Snapshot
+from ..models import ALL_SECTIONS, Sections, Snapshot
 from ..monitor import Monitor
 from ..probe import ProbeResult, diff_types
 from ..profile import Hotspots
@@ -131,11 +131,7 @@ class SgrudApp(InspectorApp):
         monitor: Monitor,
         *,
         interval: float = 1.0,
-        stacks: bool = True,
-        tasks: bool = True,
-        gc: bool = True,
-        children: bool = True,
-        ipc: bool = True,
+        sections: Sections = ALL_SECTIONS,
         sample_rate: float = 100.0,
         sample_mode: str = "cpu",
         record: str | None = None,
@@ -160,7 +156,7 @@ class SgrudApp(InspectorApp):
                 monitor, self.hotspots, rate=sample_rate, mode=sample_mode, recorders=recorders
             )
         self.interval = interval
-        self.sections = dict(stacks=stacks, tasks=tasks, gc=gc, children=children, ipc=ipc)
+        self.sections = sections
         self._timer = None
         # Bumped whenever the target changes or stops, so an answer that
         # arrives later for the old one is recognised and dropped.
@@ -277,18 +273,18 @@ class SgrudApp(InspectorApp):
         fetch = next(self._fetch_ids)
         self._inflight = fetch
         work = partial(
-            self._take_snapshot, self.monitor, self._generation, fetch, force, dict(self.sections)
+            self._take_snapshot, self.monitor, self._generation, fetch, force, self.sections
         )
         self.run_worker(work, thread=True, group="snapshot", exit_on_error=False)
 
     def _take_snapshot(
-        self, monitor: Monitor, generation: int, fetch: int, forced: bool, sections: dict
+        self, monitor: Monitor, generation: int, fetch: int, forced: bool, sections: Sections
     ) -> None:
         """Runs in a worker thread: everything it hands back goes in a message."""
         snap: Snapshot | None = None
         error: ProcessExited | str | None = None
         try:
-            snap = monitor.snapshot(**sections)
+            snap = monitor.snapshot(**sections.flags())
         except ProcessExited as e:
             error = e
         except SgrudError as e:
@@ -544,15 +540,15 @@ class SgrudApp(InspectorApp):
             return
         self._switching = True
         self.notify(f"Attaching to process {child.pid}...", timeout=3)
-        work = partial(self._attach_worker, child.pid, self.monitor.options, dict(self.sections))
+        work = partial(self._attach_worker, child.pid, self.monitor.options, self.sections)
         self.run_worker(work, thread=True, group="switch", exit_on_error=False)
 
-    def _attach_worker(self, pid: int, options: dict, sections: dict) -> None:
+    def _attach_worker(self, pid: int, options: dict, sections: Sections) -> None:
         """Runs in a worker thread: attach to a child and take its first snapshot."""
         monitor = None
         try:
             monitor = Monitor.attach(pid, **options)
-            snap = monitor.snapshot(**sections)
+            snap = monitor.snapshot(**sections.flags())
         except (SgrudError, OSError, psutil.Error) as exc:
             error = str(exc)
         except Exception as exc:
@@ -569,14 +565,14 @@ class SgrudApp(InspectorApp):
         if not self._parents or not self._can_switch_process():
             return
         self._switching = True
-        work = partial(self._reattach, self._parents[-1], dict(self.sections))
+        work = partial(self._reattach, self._parents[-1], self.sections)
         self.run_worker(work, thread=True, group="switch", exit_on_error=False)
 
-    def _reattach(self, parent: Monitor, sections: dict) -> None:
+    def _reattach(self, parent: Monitor, sections: Sections) -> None:
         """Runs in a worker thread: take a fresh snapshot of the parent."""
         parent.reset_rates()
         try:
-            snap = parent.snapshot(**sections)
+            snap = parent.snapshot(**sections.flags())
         except (SgrudError, OSError, psutil.Error) as exc:
             self.post_message(_Attached(None, None, str(exc), back=True))
         except Exception as exc:

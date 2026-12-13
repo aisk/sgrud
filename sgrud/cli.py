@@ -36,6 +36,7 @@ from . import __name__ as _pkg
 from .errors import ProcessExited, SgrudError
 from .export import FORMATS
 from .format import format_snapshot
+from .models import Sections
 from .monitor import Monitor
 from .remote import MODES
 from .watch import parse_condition
@@ -494,6 +495,17 @@ def _ps(args: argparse.Namespace) -> int:
     return 0
 
 
+def _sections(args: argparse.Namespace) -> Sections:
+    """The sections the ``--no-*`` options of :func:`_add_sections` leave."""
+    return Sections(
+        stacks=not args.no_stacks,
+        tasks=not args.no_tasks,
+        gc=not args.no_gc,
+        children=not args.no_children,
+        ipc=not args.no_ipc,
+    )
+
+
 def _without_memory(monitor: Monitor, what: str) -> bool:
     """Say so and return True when ``what`` cannot work: the target's memory is unreadable."""
     if monitor.limited is None:
@@ -509,13 +521,7 @@ def _dump(args: argparse.Namespace) -> int:
     if args.full_memory and not args.minidump:
         print("sgrud: --full-memory goes with --minidump", file=sys.stderr)
         return 1
-    sections = dict(
-        stacks=not args.no_stacks,
-        tasks=not args.no_tasks,
-        gc=not args.no_gc,
-        children=not args.no_children,
-        ipc=not args.no_ipc,
-    )
+    sections = _sections(args)
     monitor = open_monitor(
         args.target,
         args.command_argv,
@@ -543,16 +549,12 @@ def _dump(args: argparse.Namespace) -> int:
                 # A second sample a moment later gives meaningful CPU, page
                 # fault and GC rates.
                 monitor.snapshot(
-                    stacks=False,
-                    tasks=False,
-                    gc=sections["gc"],
-                    children=sections["children"],
-                    ipc=False,
+                    **dataclasses.replace(sections, stacks=False, tasks=False, ipc=False).flags()
                 )
                 time.sleep(0.1)
-                snaps: Iterator[Snapshot] = iter([monitor.snapshot(**sections)])
+                snaps: Iterator[Snapshot] = iter([monitor.snapshot(**sections.flags())])
             else:
-                snaps = monitor.stream(args.interval, **sections)
+                snaps = monitor.stream(args.interval, **sections.flags())
             for snap in snaps:
                 if args.json:
                     print(_json(snap.to_dict()), flush=True)
@@ -560,15 +562,7 @@ def _dump(args: argparse.Namespace) -> int:
                     if produced:
                         print()
                     print(
-                        format_snapshot(
-                            snap,
-                            frames=sections["stacks"],
-                            tasks=sections["tasks"],
-                            gc=sections["gc"],
-                            children=sections["children"],
-                            ipc=sections["ipc"],
-                            max_frames=args.max_frames,
-                        ),
+                        format_snapshot(snap, **sections.flags(), max_frames=args.max_frames),
                         flush=True,
                     )
                 produced += 1
@@ -1003,11 +997,7 @@ def _top(args: argparse.Namespace) -> int:
     return run_tui(
         monitor,
         interval=args.interval,
-        stacks=not args.no_stacks,
-        tasks=not args.no_tasks,
-        gc=not args.no_gc,
-        children=not args.no_children,
-        ipc=not args.no_ipc,
+        sections=_sections(args),
         sample_rate=args.rate,
         sample_mode=args.mode,
         record=args.record,

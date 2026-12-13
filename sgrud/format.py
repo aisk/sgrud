@@ -478,7 +478,7 @@ def format_snapshot(
     snap: Snapshot,
     *,
     threads: bool = True,
-    frames: bool = True,
+    stacks: bool = True,
     tasks: bool = True,
     gc: bool = True,
     children: bool = True,
@@ -497,7 +497,7 @@ def format_snapshot(
         lines.append("")
         lines.append(f"threads ({len(snap.threads)}):")
         for t in snap.threads:
-            lines.extend(format_thread(t, frames=frames, max_frames=max_frames))
+            lines.extend(format_thread(t, frames=stacks, max_frames=max_frames))
     if tasks:
         lines.append("")
         lines.append(f"asyncio tasks ({len(snap.tasks)}):")

@@ -169,7 +169,7 @@ def test_io_and_switches_of_a_real_process(target):
             assert p.sched_wait_percent is not None
             busy = next(t for t in snap.threads if t.name == "busy")
             assert busy.timeslices > 0 and busy.timeslice_rate is not None
-        text = format_snapshot(snap, frames=False)
+        text = format_snapshot(snap, stacks=False)
         assert "switches=" in text
         if p.io is not None:
             assert "io=read " in text
