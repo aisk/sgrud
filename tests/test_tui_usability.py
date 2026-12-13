@@ -65,14 +65,14 @@ async def test_sort_threads_cycles_and_keeps_selection():
         await pilot.press("down")
         assert table.cursor_key == 11
         await pilot.press("s")
-        assert app.thread_sort == "cpu"
+        assert app.threads_view.sort == "cpu"
         assert order() == [11, 13, 10, 12], "busiest first, unknown last"
         assert table.cursor_key == 11
         assert "cpu% ▼" in [str(c.label) for c in table.columns.values()]
         await pilot.press("s")
         assert order() == [11, 13, 12, 10]
         await pilot.press("s")
-        assert app.thread_sort == "tid" and order() == [10, 11, 12, 13]
+        assert app.threads_view.sort == "tid" and order() == [10, 11, 12, 13]
         # The order holds across refreshes.
         await pilot.press("s")
         app.apply_snapshot(_threads_snapshot())

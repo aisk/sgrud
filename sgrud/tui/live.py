@@ -325,8 +325,8 @@ class SgrudApp(InspectorApp):
         self.hotspots.freeze()
         self.notify(str(exc), severity="warning", timeout=10)
         self._update_summary()
-        self._show_thread(None)
-        self._show_task(None)
+        self.threads_view.show(None)
+        self.tasks_view.show(None)
 
     # -- hotspots ------------------------------------------------------
 
@@ -356,14 +356,14 @@ class SgrudApp(InspectorApp):
             if not self.exited:
                 self.sampler.start()
         if self.snapshot:
-            self._update_hotspots(self.snapshot)
-            self._update_flame(self.snapshot)
+            self.hotspots_view.update(self.snapshot)
+            self.hotspots_view.update_flame(self.snapshot)
 
     def action_clear_hotspots(self) -> None:
         self.hotspots.reset()
         if self.snapshot:
-            self._update_hotspots(self.snapshot)
-            self._update_flame(self.snapshot)
+            self.hotspots_view.update(self.snapshot)
+            self.hotspots_view.update_flame(self.snapshot)
 
     # -- probing -------------------------------------------------------
 

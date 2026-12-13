@@ -299,7 +299,7 @@ async def test_hotspots_line_view(monitor):
         await pilot.press("5")
         await wait_for(pilot, lambda: app.hotspots.samples > 20 and app.snapshot is not None)
         await pilot.press("l")
-        assert app.hot_lines
+        assert app.hotspots_view.lines
         await wait_for(pilot, lambda: app.query_one("#hot-table", KeyedTable).row_count > 0)
         table = app.query_one("#hot-table", KeyedTable)
         labels = [str(c.label) for c in table.columns.values()]

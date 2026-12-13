@@ -169,7 +169,7 @@ async def test_tui_marks_vanished_thread_stale():
         await start_fake(app, pilot)
         app.apply_snapshot(_fake_snapshot([(42, "main"), (43, "worker")]))
         await pilot.pause()
-        app._selected_tid = 43
+        app.threads_view.selected = 43
         app.apply_snapshot(_fake_snapshot([(42, "main"), (43, "worker")]))
         stack = app.query_one("#thread-stack", StackPanel)
         assert stack.last_title.startswith("[43] worker") and not stack.stale
@@ -222,7 +222,7 @@ async def test_tui_hotspots_tab(monitor, tmp_path):
         funcs = [str(table.get_row_at(i)[4]) for i in range(min(table.row_count, 5))]
         assert "busy_loop" in funcs
         await pilot.press("s")
-        assert app.hot_sort == "total"
+        assert app.hotspots_view.sort == "total"
 
         # f opens the thread filter, a choice hands focus back to the table.
         assert table.has_focus
@@ -233,7 +233,7 @@ async def test_tui_hotspots_tab(monitor, tmp_path):
         await pilot.press("down", "enter")
         await pilot.pause()
         assert not select.expanded
-        assert app.hot_thread == app.snapshot.threads[0].tid
+        assert app.hotspots_view.thread == app.snapshot.threads[0].tid
         assert table.has_focus
         await pilot.press("f")
         await pilot.pause()
@@ -292,7 +292,7 @@ async def test_tui_flame_tab(monitor):
         )
         app.query_one("#flame-filter", Select).value = busy
         await pilot.pause()
-        assert app.hot_thread == busy
+        assert app.hotspots_view.thread == busy
         assert app.query_one("#hot-filter", Select).value == busy
         assert graph.root.tid == busy
         assert all(c.node.tid is None or c.depth == 0 for c in graph.cells())

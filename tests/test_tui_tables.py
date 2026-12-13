@@ -151,7 +151,7 @@ async def test_task_tree_keeps_collapsed_nodes_and_cursor_by_task():
         root_a = next(n for n in tree.root.children if n.data == 1)
         root_a.collapse()
         await pilot.pause()
-        assert 1 in app._collapsed_tasks
+        assert 1 in app.tasks_view.collapsed
 
         # Put the cursor on root-b.
         tree.move_cursor(next(n for n in tree.root.children if n.data == 2))
@@ -166,7 +166,7 @@ async def test_task_tree_keeps_collapsed_nodes_and_cursor_by_task():
         assert not root_a.is_expanded, "a collapsed task must stay collapsed"
         assert next(n for n in tree.root.children if n.data == 2).is_expanded
         assert _cursor_task(tree) == 2, "the cursor stays on its task, not its line"
-        assert app._selected_task == 2
+        assert app.tasks_view.selected == 2
 
         # Expanding it again is remembered as well.
         root_a.expand()
