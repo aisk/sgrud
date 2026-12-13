@@ -12,8 +12,8 @@ sgrud không bao giờ dừng hay chèn mã vào tiến trình đích. Nó đọ
 
 ## Tính năng
 
-- **Process**: bộ nhớ được chia nhỏ đến mức nền tảng cho phép, CPU, page fault, I/O, chuyển ngữ cảnh, giới hạn, hạn mức, mức điều tiết và áp lực của cgroup, cùng các tiến trình con, trong đó các trình thông dịch Python được đánh dấu. Chọn một tiến trình con Python và nhấn Enter để xem nó, rồi `b` để quay lại.
-- **Threads**: mọi luồng cùng trạng thái, tỷ lệ CPU, ngăn xếp Python trực tiếp và, trên Linux, lời gọi hệ thống mà luồng đang bị chặn.
+- **Process**: bộ nhớ được chia nhỏ đến mức nền tảng cho phép, CPU, page fault, I/O, chuyển ngữ cảnh, giới hạn, hạn mức, mức điều tiết và áp lực của cgroup (trên Windows là giới hạn của job object, commit charge và chế độ hiệu quả), cùng các tiến trình con, trong đó các trình thông dịch Python được đánh dấu. Chọn một tiến trình con Python và nhấn Enter để xem nó, rồi `b` để quay lại.
+- **Threads**: mọi luồng cùng trạng thái, tỷ lệ CPU, ngăn xếp Python trực tiếp và lời gọi hệ thống mà luồng đang bị chặn (Linux), hoặc lý do chờ của nhân và, qua Wait Chain Traversal, ai đang giữ thứ nó chờ (Windows).
 - **Tasks**: cây tác vụ asyncio, mỗi tác vụ kèm các frame coroutine mà nó đang dừng.
 - **GC**: thời gian dành cho thu gom, tốc độ thu gom, số đối tượng được theo dõi, lịch sử các lần thu gom và các hàm đã kích hoạt chúng.
 - **Hotspots** và **Flame**: một trình lập hồ sơ lấy mẫu chạy nền với các chế độ CPU, wall, GIL, exception và tác vụ asyncio, hiển thị dưới dạng bảng hoặc flame graph, tích lũy hoặc trong 30 giây / 5 phút gần nhất.
@@ -21,6 +21,7 @@ sgrud không bao giờ dừng hay chèn mã vào tiến trình đích. Nó đọ
 - `sgrud diagnose` theo dõi mục tiêu vài giây và báo cáo những gì đáng chú ý: vòng lặp sự kiện asyncio bị chặn, luồng bị kẹt hoặc deadlock, tranh chấp GIL, thời gian trong GC, bộ nhớ gần giới hạn, thiếu CPU, descriptor sắp cạn. `sgrud watch` lưu snapshot, kết quả chẩn đoán và một flame graph mỗi khi một điều kiện như `rss > 2G` hay `cpu > 90 for 10s` đúng.
 - `sgrud ps` liệt kê các tiến trình Python mà sgrud có thể kiểm tra, và có thể chỉ định mục tiêu bằng một phần dòng lệnh của nó thay cho pid.
 - `sgrud dump` in cùng nội dung dưới dạng văn bản hoặc JSON, `sgrud profile` lấy mẫu một lúc và ghi ra bất kỳ định dạng Tachyon nào, còn `sgrud probe` hỏi mục tiêu những gì chỉ đọc bộ nhớ thì không thấy được, kể cả tracemalloc và mức tăng số đối tượng theo kiểu. `--web` phục vụ giao diện cho trình duyệt, được bảo vệ bằng một mã truy cập tạo cho mỗi lần chạy.
+- `sgrud diff` so sánh hai snapshot đã lưu, `sgrud metrics` cung cấp các số liệu và kết quả chẩn đoán cho Prometheus, và trên Windows `sgrud dump --minidump` ghi một minidump cho WinDbg từ bản sao của tiến trình.
 - Một lớp `Monitor` trả về các dataclass đơn giản, nên mọi thứ đều dùng được như một thư viện.
 
 ## Cài đặt
@@ -49,6 +50,9 @@ sgrud dump PID                      một snapshot dạng văn bản, --json đ�
 sgrud profile PID -d 30 --mode gil  lấy mẫu luồng giữ GIL trong 30 giây, in các hàm nóng nhất
 sgrud profile PID -o out.html       thay vào đó ghi ra flame graph
 sgrud probe PID --diff 30           chạy một script trong mục tiêu hai lần, cho thấy kiểu nào tăng
+sgrud diff before.json after.json   những gì thay đổi giữa hai snapshot đã lưu
+sgrud metrics PID                   cung cấp số liệu cho Prometheus tại :9464/metrics
+sgrud dump PID --minidump out.dmp   ghi thêm một minidump cho WinDbg (Windows)
 ```
 
 `examples/demo_app.py` đưa nội dung lên mọi tab. Hãy chạy nó và trỏ sgrud vào: `sgrud demo_app`.

@@ -12,8 +12,8 @@ sgrud は対象を停止させることも、計装することもありませ�
 
 ## 機能
 
-- **Process**: プラットフォームが許す限り分解したメモリ、CPU、ページフォルト、I/O、コンテキストスイッチ、上限、cgroup のクォータ・スロットル・プレッシャー、そして子プロセスの一覧 (Python インタープリタであるものには印が付きます)。Python の子プロセスを選んで Enter を押すとそれを調べ、`b` で戻ります。
-- **Threads**: すべてのスレッドの状態、CPU 占有率、ライブの Python スタック、Linux ではブロックしているシステムコール。
+- **Process**: プラットフォームが許す限り分解したメモリ、CPU、ページフォルト、I/O、コンテキストスイッチ、上限、cgroup のクォータ・スロットル・プレッシャー (Windows ではジョブオブジェクトの上限、コミットチャージ、効率モード)、そして子プロセスの一覧 (Python インタープリタであるものには印が付きます)。Python の子プロセスを選んで Enter を押すとそれを調べ、`b` で戻ります。
+- **Threads**: すべてのスレッドの状態、CPU 占有率、ライブの Python スタック、そしてブロックしているシステムコール (Linux) またはカーネルの待機理由と、Wait Chain Traversal で調べた待ち先の所有者 (Windows)。
 - **Tasks**: asyncio のタスクツリー。各タスクが停止しているコルーチンフレーム付き。
 - **GC**: 回収に費やした時間、回収レート、追跡中のオブジェクト数、回収の履歴、そして回収のきっかけになった関数。
 - **Hotspots** と **Flame**: CPU、wall、GIL、exception、asyncio タスクの各モードを持つバックグラウンドサンプリングプロファイラ。表またはフレームグラフで、累積または直近 30 秒 / 5 分の範囲で表示します。
@@ -21,6 +21,7 @@ sgrud は対象を停止させることも、計装することもありませ�
 - `sgrud diagnose` は対象を数秒間観察し、目立つ点を報告します: ブロックされた asyncio イベントループ、止まったままのスレッドやデッドロック、GIL の競合、GC に費やす時間、上限に近いメモリ、CPU 不足、尽きかけのディスクリプタ。`sgrud watch` は `rss > 2G` や `cpu > 90 for 10s` のような条件が成り立つたびに、スナップショット、診断結果、フレームグラフを保存します。
 - `sgrud ps` は sgrud が調べられる Python プロセスを一覧表示します。対象は pid の代わりにコマンドラインの一部で指定することもできます。
 - `sgrud dump` は同じ内容をテキストか JSON で出力し、`sgrud profile` は一定時間サンプリングして Tachyon の任意の形式で書き出し、`sgrud probe` はメモリだけでは分からない情報 (tracemalloc や型ごとのオブジェクト数の増加を含む) を対象に問い合わせます。`--web` は同じ画面を、実行ごとのアクセストークンで保護したうえでブラウザに表示します。
+- `sgrud diff` は保存した 2 つのスナップショットを比較し、`sgrud metrics` は数値と診断結果を Prometheus に公開し、Windows では `sgrud dump --minidump` がプロセスのクローンから WinDbg 用のミニダンプを書き出します。
 - 単純な dataclass を返す `Monitor` クラス。すべての機能をライブラリとしても利用できます。
 
 ## インストール
@@ -49,6 +50,9 @@ sgrud dump PID                      テキストのスナップショットを 1
 sgrud profile PID -d 30 --mode gil  GIL を持つスレッドを 30 秒サンプリングし、最も重い関数を表示
 sgrud profile PID -o out.html       代わりにフレームグラフを書き出す
 sgrud probe PID --diff 30           対象内でスクリプトを 2 回実行し、増えた型を表示
+sgrud diff before.json after.json   保存した 2 つのスナップショットの差分
+sgrud metrics PID                   数値を :9464/metrics で Prometheus に公開
+sgrud dump PID --minidump out.dmp   WinDbg 用のミニダンプも書き出す (Windows)
 ```
 
 `examples/demo_app.py` はどのタブにも何かを表示させる対象プログラムです。起動して sgrud を向けてください: `sgrud demo_app`。

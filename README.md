@@ -14,8 +14,8 @@ sgrud never stops or instruments the target. It reads interpreter state straight
 
 ## Features
 
-- **Process**: memory broken down as far as the platform allows, CPU, page faults, I/O, context switches, limits, the cgroup's quota, throttling and pressure, and the child processes with the Python interpreters among them marked. Select a Python child and press Enter to inspect it, then `b` to return.
-- **Threads**: every thread with its state, CPU share, live Python stack and, on Linux, the system call it is blocked in.
+- **Process**: memory broken down as far as the platform allows, CPU, page faults, I/O, context switches, limits, the cgroup's quota, throttling and pressure or, on Windows, the job object's limits, the commit charge and efficiency mode, and the child processes with the Python interpreters among them marked. Select a Python child and press Enter to inspect it, then `b` to return.
+- **Threads**: every thread with its state, CPU share, live Python stack and the system call it is blocked in (Linux) or the kernel's wait reason and, through Wait Chain Traversal, who holds what it waits for (Windows).
 - **Tasks**: the asyncio task tree, each task with the coroutine frames it is parked in.
 - **GC**: time spent collecting, collection rate, tracked objects, a history of collections and the functions that triggered them.
 - **Hotspots** and **Flame**: a background sampling profiler with CPU, wall, GIL, exception and asyncio task modes, shown as a table or a flame graph, cumulatively or over the last 30 seconds / 5 minutes.
@@ -23,6 +23,7 @@ sgrud never stops or instruments the target. It reads interpreter state straight
 - `sgrud diagnose` watches the target for a few seconds and reports what stands out: a blocked asyncio event loop, stuck or deadlocked threads, GIL contention, time in the GC, memory near its limit, CPU starvation, descriptors running out. `sgrud watch` captures a snapshot, the findings and a flame graph whenever a condition such as `rss > 2G` or `cpu > 90 for 10s` holds.
 - `sgrud ps` lists the Python processes sgrud can inspect, and a target can be given by part of its command line instead of a pid.
 - `sgrud dump` prints the same as text or JSON, `sgrud profile` samples for a while and writes any Tachyon format, and `sgrud probe` asks the target for what memory alone cannot show, tracemalloc and type growth included. `--web` serves the interface to a browser, behind a per-run access token.
+- `sgrud diff` compares two recorded snapshots, `sgrud metrics` serves the figures and findings to Prometheus, and on Windows `sgrud dump --minidump` writes a minidump for WinDbg from a clone of the process.
 - A `Monitor` class that returns plain dataclasses, so all of it is available as a library.
 
 ## Installation
@@ -51,6 +52,9 @@ sgrud dump PID                      one text snapshot, --json for JSON
 sgrud profile PID -d 30 --mode gil  sample the GIL holder for 30 s, print the hottest functions
 sgrud profile PID -o out.html       write a flame graph instead
 sgrud probe PID --diff 30           run a script inside the target twice and show which types grew
+sgrud diff before.json after.json   what changed between two saved snapshots
+sgrud metrics PID                   serve the figures to Prometheus at :9464/metrics
+sgrud dump PID --minidump out.dmp   also write a minidump for WinDbg (Windows)
 ```
 
 `examples/demo_app.py` puts something on every tab. Start it and point sgrud at it: `sgrud demo_app`.

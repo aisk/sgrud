@@ -12,8 +12,8 @@ sgrud는 대상을 멈추거나 계측 코드를 주입하지 않습니다. CPyt
 
 ## 기능
 
-- **Process**: 플랫폼이 허용하는 만큼 세분화한 메모리, CPU, 페이지 폴트, I/O, 컨텍스트 스위치, 제한, cgroup의 할당량·스로틀링·압력, 그리고 Python 인터프리터를 표시한 자식 프로세스 목록. Python 자식 프로세스를 선택하고 Enter를 누르면 그것을 살펴보고, `b`로 돌아옵니다.
-- **Threads**: 모든 스레드의 상태, CPU 점유율, 실시간 Python 스택, 그리고 Linux에서는 스레드가 막혀 있는 시스템 콜.
+- **Process**: 플랫폼이 허용하는 만큼 세분화한 메모리, CPU, 페이지 폴트, I/O, 컨텍스트 스위치, 제한, cgroup의 할당량·스로틀링·압력(Windows에서는 잡 객체의 제한, 커밋 사용량, 효율 모드), 그리고 Python 인터프리터를 표시한 자식 프로세스 목록. Python 자식 프로세스를 선택하고 Enter를 누르면 그것을 살펴보고, `b`로 돌아옵니다.
+- **Threads**: 모든 스레드의 상태, CPU 점유율, 실시간 Python 스택, 그리고 스레드가 막혀 있는 시스템 콜(Linux) 또는 커널의 대기 이유와 Wait Chain Traversal로 찾은, 기다리는 대상을 쥔 쪽(Windows).
 - **Tasks**: asyncio 태스크 트리. 각 태스크가 멈춰 있는 코루틴 프레임과 함께 보여 줍니다.
 - **GC**: 수집에 쓴 시간, 수집 빈도, 추적 중인 객체 수, 수집 기록, 그리고 수집을 일으킨 함수.
 - **Hotspots**와 **Flame**: CPU, wall, GIL, exception, asyncio 태스크 모드를 갖춘 백그라운드 샘플링 프로파일러. 표나 플레임 그래프로, 누적 또는 최근 30초 / 5분 범위로 보여 줍니다.
@@ -21,6 +21,7 @@ sgrud는 대상을 멈추거나 계측 코드를 주입하지 않습니다. CPyt
 - `sgrud diagnose`는 대상을 몇 초 동안 지켜보고 눈에 띄는 점을 보고합니다: 막힌 asyncio 이벤트 루프, 멈추거나 교착 상태에 빠진 스레드, GIL 경합, GC에 쓰는 시간, 한계에 가까운 메모리, CPU 부족, 바닥나는 디스크립터. `sgrud watch`는 `rss > 2G`나 `cpu > 90 for 10s` 같은 조건이 성립할 때마다 스냅샷, 진단 결과, 플레임 그래프를 저장합니다.
 - `sgrud ps`는 sgrud가 살펴볼 수 있는 Python 프로세스를 나열하며, 대상은 pid 대신 명령줄의 일부로 지정할 수도 있습니다.
 - `sgrud dump`는 같은 내용을 텍스트나 JSON으로 출력하고, `sgrud profile`은 한동안 샘플링해 Tachyon의 어떤 형식으로든 기록하며, `sgrud probe`는 메모리만으로는 알 수 없는 정보(tracemalloc과 타입별 객체 수 증가 포함)를 대상에게 묻습니다. `--web`은 실행마다 만드는 접근 토큰으로 보호한 채 같은 화면을 브라우저로 제공합니다.
+- `sgrud diff`는 저장한 두 스냅샷을 비교하고, `sgrud metrics`는 수치와 진단 결과를 Prometheus에 제공하며, Windows에서는 `sgrud dump --minidump`가 프로세스의 복제본에서 WinDbg용 미니덤프를 기록합니다.
 - 평범한 dataclass를 돌려주는 `Monitor` 클래스. 모든 기능을 라이브러리로도 쓸 수 있습니다.
 
 ## 설치
@@ -49,6 +50,9 @@ sgrud dump PID                      텍스트 스냅샷 한 번, --json이면 JS
 sgrud profile PID -d 30 --mode gil  GIL을 가진 스레드를 30초 샘플링해 가장 뜨거운 함수 출력
 sgrud profile PID -o out.html       대신 플레임 그래프로 기록
 sgrud probe PID --diff 30           대상 안에서 스크립트를 두 번 실행해 늘어난 타입 표시
+sgrud diff before.json after.json   저장한 두 스냅샷 사이의 변화
+sgrud metrics PID                   :9464/metrics에서 Prometheus에 수치 제공
+sgrud dump PID --minidump out.dmp   WinDbg용 미니덤프도 기록 (Windows)
 ```
 
 `examples/demo_app.py`는 모든 탭에 무언가를 띄워 줍니다. 실행한 뒤 sgrud로 가리키세요: `sgrud demo_app`.

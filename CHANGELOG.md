@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- On Windows, threads carry the scheduler state (`running`, `ready`, `waiting`), the kernel's
+  wait reason (`UserRequest`, `DelayExecution`, `WrQueue`, ...) as `Thread.syscall` and their
+  context switches as `Thread.timeslices`, so wall mode marks threads on a CPU and the stuck
+  thread rule can tell a thread that never ran.
+- On Windows, waiting threads are followed with Wait Chain Traversal (`Thread.wait_chain`): what
+  a thread waits for and who owns it, across processes. A new `wait-deadlock` finding reports a
+  chain that loops back on itself, and a wait on a mutex or critical section corroborates
+  `possible-deadlock`.
+- On Windows, the job object the process runs in (`Process.job`: memory limits and usage, CPU
+  rate cap, process count), the system's commit charge (`Process.commit`) and the priority
+  class, efficiency mode, memory and I/O priority (`Process.priority`). The `memory-limit` finding
+  and the `memory_percent` watch metric cover job limits, and new `commit-limit` and
+  `efficiency-mode` findings and a `commit_percent` metric were added. `cpu-throttled` fires when
+  threads wait for a job's CPU rate control.
+- On Windows, handles counted by object type (`IPC.handle_types`) and named file mappings,
+  `multiprocessing.shared_memory` segments among them, listed as shared memory.
+- A `handle-growth` finding for descriptors or handles that rise in every snapshot, naming the
+  handle types that grew on Windows.
+- `sgrud dump --minidump FILE` writes a minidump for WinDbg or Visual Studio on Windows, from a
+  clone of the process so the target pauses only for the clone, with `--full-memory` for every
+  page.
+- `sgrud diff` and `sgrud.diff_snapshots()` compare two recorded snapshots.
+- `sgrud metrics` serves the watch metrics and the current findings in the Prometheus text format.
+- On macOS, threads have names, CPU times and run state when sgrud runs as root, read through the
+  target's Mach task port.
+
+### Changed
+
+- `load_recording` and `Recording` live in `sgrud.recording` and are exported from `sgrud`;
+  `sgrud.tui` still re-exports them.
+
 ## [0.3.0] - 2026-12-13
 
 ### Changed

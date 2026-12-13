@@ -4,7 +4,7 @@ Everything the [README](../README.md) leaves out: each command and its options, 
 
 ## Commands
 
-Every command except `ps` and `replay` takes a target, which is one of:
+Every command except `ps`, `replay` and `diff` takes a target, which is one of:
 
 - a pid;
 - a name: any other word is matched, ignoring case, against the command lines of the Python processes `sgrud ps` lists. Exactly one match is attached to; several print the candidates and exit with status 2; none is an error. A name that is also a command (`watch`, say) needs the hidden default command spelled out: `sgrud top watch`;
@@ -84,6 +84,8 @@ sgrud dump run -- python app.py     `run -- CMD` works in place of a pid everywh
 | `-c`, `--count N` | stop after N snapshots |
 | `--json` | emit one JSON object per line, the same shape as `Snapshot.to_dict()`. The JSON is strict: it never contains `NaN` or `Infinity`, an unknown figure is `null` |
 | `--max-frames N` | frames per thread to show |
+| `--minidump FILE.dmp` | also write a minidump of the target for WinDbg or Visual Studio (Windows). The kernel clones the process (`PssCaptureSnapshot`) and the dump is written from the clone, so the target pauses only for as long as cloning takes. The dump holds the private read-write memory, which is where the Python heap is, thread stacks and contexts, handles and modules |
+| `--full-memory` | with `--minidump`, put every page of the target in the dump, which makes it about as large as the target's virtual memory in use |
 | `--no-stacks`, `--no-tasks`, `--no-gc`, `--no-children`, `--no-ipc`, `--no-native` | as above |
 
 ### profile
@@ -193,6 +195,36 @@ Opens the terminal interface on snapshots recorded earlier instead of a live tar
 | --- | --- |
 | `--speed N` | playback speed, 2 for twice as fast (default 1) |
 
+### diff
+
+```
+sgrud diff run.jsonl                compare the first and the last snapshot of a recording
+sgrud diff before.json after.json   compare the last snapshot of each
+```
+
+Shows what changed between two snapshots, section by section, leaving out the figures that did not: memory figures, the threads that started and ended (by name when the snapshots are of two processes), asyncio tasks counted by the coroutine they are parked in, collections and tracked objects per generation, handles by type on Windows or descriptors by kind elsewhere, and children that came and went. Between two snapshots of the same process it also gives the CPU share, page faults, I/O and context switches over the interval, since a snapshot's own rates only cover the second before it. A recording is anything `replay` reads: `sgrud dump --json` output, a snapshot saved with `d` in the interface, or a `watch` capture's `snapshot.json`. The comparison is available as `sgrud.diff_snapshots(before, after)`, which returns `Change` objects.
+
+| Option | Meaning |
+| --- | --- |
+| `--json` | emit `{before, after, changes}`, `changes` a list of `{section, name, before, after, delta, change}` |
+
+### metrics
+
+```
+sgrud metrics PID                   serve http://127.0.0.1:9464/metrics until the target exits
+sgrud metrics myapp --port 9100 -n 15
+sgrud metrics PID --once            print one exposition and exit
+```
+
+Takes a snapshot every interval and serves its figures in the Prometheus text format, for Prometheus, an OpenTelemetry collector's Prometheus receiver or anything else that scrapes. Every [watch metric](#watch-conditions) the snapshot has becomes a gauge named `sgrud_<metric>` with its unit as a suffix (`sgrud_rss_bytes`, `sgrud_cpu_percent`, `sgrud_faults_per_second`), labelled with the pid. `sgrud_findings{severity=...}` counts what the diagnose rules report over the last ten snapshots, and `sgrud_finding{code=...,severity=...}` is 1 for each code present. `sgrud_target_info{pid,exe}` names the process. A target named `diff` or `metrics` needs `sgrud top NAME` like the other command names.
+
+| Option | Meaning |
+| --- | --- |
+| `--host HOST` | address to serve on (default 127.0.0.1) |
+| `--port PORT` | port to serve on (default 9464) |
+| `-n`, `--interval N` | seconds between snapshots (default 5) |
+| `--once` | print one exposition to stdout instead of serving, for a node_exporter textfile say |
+
 ### Demo
 
 `examples/demo_app.py` puts something on every tab. It runs busy and blocked threads, an asyncio task tree, `multiprocessing` workers, pipes, sockets, shared memory and a file lock a child process holds. Start it and point sgrud at the pid it prints, or at its name: `sgrud demo_app`.
@@ -204,27 +236,31 @@ Opens the terminal interface on snapshots recorded earlier instead of a live tar
 | Code | Severity | Fires when |
 | --- | --- | --- |
 | `event-loop-blocked` | warning | a thread's stack holds an asyncio event loop (`_run_once` in `asyncio/base_events.py`) that is running a callback (`Handle._run`) rather than polling its selector, in consecutive snapshots at least `EVENT_LOOP_BLOCKED_SECONDS` (1 s) apart, in the same callback and either at the same line or on a CPU throughout. The finding names the callback, the latest line and, with hotspots, the thread's most sampled line. Snapshots cannot rule out that the loop got back to its selector between them |
-| `thread-stuck` | info, warning | a thread has had the same stack, without holding or waiting for the GIL and without using CPU (under `IDLE_CPU_PERCENT`, 1%), in every snapshot of the last `STUCK_SECONDS` (3 s). Threads parked in a known idle wait (`Event.wait`, `Condition.wait`, `queue.Queue.get`, a selector, a thread pool worker waiting for work, ...) or, on Linux, in an idle system call (`clock_nanosleep`, `epoll_wait`, `read`, ...) do not count, nor does a thread the sampler mostly caught elsewhere (its top line under `STUCK_LINE_PERCENT`, 80%, of its samples). A warning when Linux says the kernel did not schedule the thread once in that time, or when it is acquiring a lock; info otherwise, since a long `time.sleep` or a blocking call without a timeout looks the same |
-| `possible-deadlock` | warning, info | a warning when two or more stuck threads are acquiring locks: their innermost frame is a lock acquisition in `threading.py` or, on Linux, they wait in `futex`. Info when two or more stuck threads have no such corroboration but no thread held the GIL in that time either. `threading.Lock` is written in C and leaves no frame, so outside Linux a deadlock on plain locks shows as the info finding |
+| `wait-deadlock` | critical | Windows' Wait Chain Traversal found a thread whose wait leads back to itself: it waits on a mutex, critical section or another thread that, step by step, waits on it. The finding gives each step of the chain, which can run through other processes. The traversal does not know CPython's own locks, so this catches deadlocks in extension modules, COM and the Windows API |
+| `thread-stuck` | info, warning | a thread has had the same stack, without holding or waiting for the GIL and without using CPU (under `IDLE_CPU_PERCENT`, 1%), in every snapshot of the last `STUCK_SECONDS` (3 s). Threads parked in a known idle wait (`Event.wait`, `Condition.wait`, `queue.Queue.get`, a selector, a thread pool worker waiting for work, ...), on Linux in an idle system call (`clock_nanosleep`, `epoll_wait`, `read`, ...) or on Windows in an idle wait reason (`DelayExecution`, `WrQueue`, `WrUserRequest`, ...) do not count, nor does a thread the sampler mostly caught elsewhere (its top line under `STUCK_LINE_PERCENT`, 80%, of its samples). A warning when the kernel did not schedule the thread once in that time (Linux and Windows count that), or when it is acquiring a lock; info otherwise, since a long `time.sleep` or a blocking call without a timeout looks the same |
+| `possible-deadlock` | warning, info | a warning when two or more stuck threads are acquiring locks: their innermost frame is a lock acquisition in `threading.py`, on Linux they wait in `futex`, or on Windows their wait chain starts at a mutex or critical section. Info when two or more stuck threads have no such corroboration but no thread held the GIL in that time either. `threading.Lock` is written in C and leaves no frame, so on macOS a deadlock on plain locks shows as the info finding |
 | `gil-contention` | warning | on average at least `GIL_WAITERS` (2) threads were flagged as waiting for the GIL in the snapshots |
 | `gc-time` | warning, critical | the mean share of wall time in garbage collection is at least `GC_SHARE_WARNING` (10%), critical from `GC_SHARE_CRITICAL` (30%). With hotspots it names the function collections were most often started from |
 | `gc-uncollectable` | info, warning | collections have found uncollectable objects; a warning when the count grew during the window |
 | `gc-oldest-rate` | warning | an interpreter's oldest generation was collected at least `GC_OLDEST_RATE` (0.5) times per second. Each of those collections walks every tracked object |
-| `memory-limit` | warning, critical | cgroup memory usage is at least `MEMORY_LIMIT_WARNING` (90%) of its limit, critical from `MEMORY_LIMIT_CRITICAL` (97%) |
+| `memory-limit` | warning, critical | cgroup memory usage, or on Windows the committed memory of the job object the process runs in or the process's own private bytes against the job's per-process limit, is at least `MEMORY_LIMIT_WARNING` (90%) of the limit, critical from `MEMORY_LIMIT_CRITICAL` (97%) |
+| `commit-limit` | warning, critical | the system's commit charge is at least `COMMIT_WARNING` (90%) of the commit limit, RAM plus page files, critical from `COMMIT_CRITICAL` (97%) (Windows). At the limit allocations fail in every process, whatever the free physical memory |
 | `oom-kills` | warning, critical | the cgroup's `memory.events` counts OOM kills, critical when the count grew during the window. They may have been other processes of the cgroup |
 | `swap` | info, warning | part of the process is in swap, a warning from `SWAP_SHARE_WARNING` (10%) of RSS |
 | `major-faults` | warning | at least `MAJOR_FAULT_RATE` (100) major faults per second |
 | `rss-growth` | info | RSS rose or stayed level in every one of at least `RSS_GROWTH_SNAPSHOTS` (3) snapshots and grew by `RSS_GROWTH_BYTES` (8 MiB) or more. The finding gives the slope and calls it growth, since a short window cannot tell a leak from a cache warming up |
-| `cpu-throttled` | warning | the cgroup was throttled in at least `THROTTLED_PERCENT` (25%) of its enforcement periods |
+| `cpu-throttled` | warning | the cgroup was throttled in at least `THROTTLED_PERCENT` (25%) of its enforcement periods, or on Windows a thread was seen waiting for its job's CPU rate control (`WrCpuRateControl`) |
+| `efficiency-mode` | info, warning | the process runs in efficiency mode (EcoQoS) or in the idle priority class (Windows), a warning when it used at least `BUSY_CPU_PERCENT` (50%) CPU meanwhile. Windows runs it on efficient cores at a low clock, after everything else. The throttling Windows decides on its own for background windows is not visible from outside |
 | `cpu-wait` | warning | the threads spent at least `SCHED_WAIT_PERCENT` (20%) of wall time, summed over threads, runnable but waiting for a CPU (Linux) |
 | `cpu-pressure`, `memory-pressure`, `io-pressure` | warning, critical | the cgroup's 10 second `some` pressure is at least `PRESSURE_SOME_PERCENT` (20%), critical when `full` is at least `PRESSURE_FULL_PERCENT` (10%) |
 | `fds-limit` | warning, critical | descriptors in use are at least `FDS_WARNING` (80%) of the soft `RLIMIT_NOFILE`, critical from `FDS_CRITICAL` (95%). Windows has no such limit |
 | `file-lock-wait` | warning | the target is blocked on a file lock, naming the pid holding it (Linux) |
 | `pids-limit` | warning, critical | the cgroup's tasks, threads included, are at least `PIDS_WARNING` (80%) of `pids.max`, critical from `PIDS_CRITICAL` (95%) |
+| `handle-growth` | info | descriptors, or handles on Windows, rose or stayed level in every one of at least `HANDLE_GROWTH_SNAPSHOTS` (5) snapshots and grew by `HANDLE_GROWTH_COUNT` (200) or more. On Windows the finding names the handle types that grew most |
 | `process-state` | warning, critical | the process is stopped or being traced (warning) or a zombie (critical) |
 | `not-checked` | info | a section failed in every snapshot, so the rules that need it saw nothing. In limited mode that is the stacks, asyncio, GIL and GC rules |
 
-On Windows threads carry no scheduler state, so "not running" means no GIL flag and less than 1% CPU, and stuck threads are never more than info unless a `threading` lock frame corroborates them.
+On macOS threads carry no scheduler state, so "not running" means no GIL flag and less than 1% CPU, and stuck threads are never more than info unless a `threading` lock frame corroborates them.
 
 ## Watch conditions
 
@@ -252,7 +288,8 @@ finding OP SEVERITY
 | `faults`, `major_faults` | per second | page faults |
 | `io_read`, `io_write` | bytes per second | I/O, see [Platforms](#platforms) |
 | `switches` | per second | context switches |
-| `memory_percent` | percent | cgroup memory in percent of its limit (Linux) |
+| `memory_percent` | percent | cgroup memory (Linux) or job object memory (Windows) in percent of its limit |
+| `commit_percent` | percent | the system's commit charge in percent of its limit (Windows) |
 | `throttled` | percent | cgroup periods throttled (Linux) |
 | `cpu_pressure`, `memory_pressure`, `io_pressure` | percent | the cgroup's 10 second `some` pressure (Linux, cgroup v2) |
 | `uptime` | seconds | time since the target started |
@@ -313,11 +350,11 @@ When sgrud started the target (`sgrud run -- ...`) the target does not share the
 
 ### Process
 
-The Process tab breaks memory down as far as the platform allows, see [Platforms](#platforms), and lists the target's child processes with their CPU and memory, marking the ones that are Python interpreters, so a `multiprocessing` pool or a worker started by a supervisor is one glance away. Select a Python child and press `enter` to inspect it in the same interface; `b` returns to the previous target, including after the child exits. Each switch clears the displayed histories and hotspots while keeping the sampling mode, window and refresh interval. Failed attachment leaves the current target intact. Returning from a child does not terminate it. Process switching is disabled during recording or a probe. On Linux the tab also shows the cgroup the target runs in, the container's cgroup say: its memory limit and usage, its CPU quota and the share of periods it was throttled in, OOM kills, and the pid limit, which threads count against, next to how many CPUs the process may run on. Every cgroup figure is for the whole cgroup, not just the target. Below the memory figures are the [activity figures](#activity-figures): I/O, context switches, time spent waiting for a CPU and the cgroup's pressure, where the platform reports them.
+The Process tab breaks memory down as far as the platform allows, see [Platforms](#platforms), and lists the target's child processes with their CPU and memory, marking the ones that are Python interpreters, so a `multiprocessing` pool or a worker started by a supervisor is one glance away. Select a Python child and press `enter` to inspect it in the same interface; `b` returns to the previous target, including after the child exits. Each switch clears the displayed histories and hotspots while keeping the sampling mode, window and refresh interval. Failed attachment leaves the current target intact. Returning from a child does not terminate it. Process switching is disabled during recording or a probe. On Linux the tab also shows the cgroup the target runs in, the container's cgroup say: its memory limit and usage, its CPU quota and the share of periods it was throttled in, OOM kills, and the pid limit, which threads count against, next to how many CPUs the process may run on. Every cgroup figure is for the whole cgroup, not just the target. On Windows the tab shows the job object the target runs in instead, Windows' counterpart of a cgroup that containers, CI runners and IDEs put their processes in: its limit on committed memory and its usage, the per-process limit, a CPU rate cap or weight and the process count. It also shows the system's commit charge against its limit, and below the activity figures the priority class, efficiency mode, memory and I/O priority. Below the memory figures are the [activity figures](#activity-figures): I/O, context switches, time spent waiting for a CPU and the cgroup's pressure, where the platform reports them.
 
 ### Threads
 
-Every thread with its state, CPU share and live Python stack. On Linux the tab adds the system call a sleeping thread sits in and the descriptor it is on, `read(fd 4)` say. Only what the kernel reports is shown: a `futex` wait is a lock or the GIL, and the Python stack next to it says which. Where the kernel reports it (Linux) a `wait%` column shows the share of time each thread was runnable but had no CPU.
+Every thread with its state, CPU share and live Python stack. On Linux the tab adds the system call a sleeping thread sits in and the descriptor it is on, `read(fd 4)` say. On Windows it adds the kernel's wait reason instead: `UserRequest` for a wait on a handle (a lock, an event, a socket), `DelayExecution` for `Sleep`, `WrQueue` for an I/O completion port or the thread pool, `WrLpcReply` for a call into another process, `WrCpuRateControl` for a job's CPU cap. For a thread waiting on something Wait Chain Traversal can follow (a mutex, a critical section, a COM or ALPC call, SendMessage, another thread or process) the stack panel adds the chain: what it waits for, which thread owns it, what that thread waits for, across processes. Only what the kernel reports is shown: a `futex` wait is a lock or the GIL, and the Python stack next to it says which. Where the kernel reports it (Linux) a `wait%` column shows the share of time each thread was runnable but had no CPU.
 
 ### Tasks
 
@@ -343,7 +380,7 @@ Hotspots and Flame share one background sampler (`--rate`, default 100 Hz) that 
 
 ### IPC
 
-The IPC tab is for the process that hangs: it lists every descriptor the target has open, pipes, sockets with their addresses and state, shared memory, files, and for each pipe which of the target's parent and children hold the other end. Above the table are the descriptor count against its limit, the shared memory segments and `multiprocessing` semaphores mapped, and the file locks the target holds or, in red, is blocked waiting for and by which pid. On Linux the table names the thread blocked on each descriptor, matching the system call shown on the Threads tab.
+The IPC tab is for the process that hangs: it lists every descriptor the target has open, pipes, sockets with their addresses and state, shared memory, files, and for each pipe which of the target's parent and children hold the other end. Above the table are the descriptor count against its limit, the shared memory segments and `multiprocessing` semaphores mapped, and the file locks the target holds or, in red, is blocked waiting for and by which pid. On Linux the table names the thread blocked on each descriptor, matching the system call shown on the Threads tab. On Windows the summary counts the handles by object type (`File`, `Event`, `Section`, `Semaphore`, `ALPC Port`, ...), which tells what a growing handle count is made of, and lists the named file mappings as shared memory, `multiprocessing.shared_memory` segments among them. The handle table is read at most every five seconds, less often when reading it takes long.
 
 ## Web
 
@@ -382,6 +419,9 @@ with Monitor.attach(pid) as m:  # or Monitor.spawn(["python", "app.py"])
     print([(c.pid, c.python, c.rss) for c in snap.children])
     print(snap.ipc.num_fds, snap.ipc.locks, [(f.fd, f.kind, f.target) for f in snap.ipc.files])
     print([(t.name, t.syscall.describe()) for t in snap.threads if t.syscall])
+    print([t.wait_chain.describe() for t in snap.threads if t.wait_chain])  # Windows
+    print(snap.process.job, snap.process.commit, snap.process.priority)  # Windows
+    print(snap.ipc.handle_types)  # Windows: handles by object type
     print(snap.to_dict())  # JSON friendly, no NaN
     result = m.probe(types=5)  # runs code in the target, see Probing
     print(result.gc_threshold, result.gc_count, result.types)
@@ -451,11 +491,11 @@ except ProcessExited:
 
 ## Platforms
 
-Stacks, asyncio tasks, GC and the profiler come from `_remote_debugging` and behave the same everywhere. Process and thread accounting comes from the OS through psutil, and that is where the platforms differ.
+Stacks, asyncio tasks, GC and the profiler come from `_remote_debugging` and behave the same everywhere. Process and thread accounting comes from the OS, through psutil and the platform's own interfaces, and that is where the platforms differ.
 
 - **Linux** reports everything, including per-thread scheduler state, which is what marks a thread as on CPU in wall mode, and the full memory picture: the anonymous and file backed parts of rss, USS and PSS, the brk heap and anonymous mappings, transparent huge pages, page fault rates, the cgroup memory limit and the OOM score, and with cgroup v2 the cgroup's CPU quota, throttling, OOM kills, pid limit and pressure. It is also the only platform with the full IPC picture: pipes and their other ends, shared memory, file locks and the system call each thread is blocked in (which needs the same access as reading memory, and a call table sgrud has for x86_64, aarch64, riscv64 and loongarch64; elsewhere calls show by number).
-- **Windows** has thread names and per-thread CPU time but no scheduler state, so threads read as `?` instead of `cpu` / `idle` in wall mode. Memory is `rss`, `vms`, the peak working set, private bytes, USS and the page fault rate. IPC is the handle count, open files and sockets, without descriptor numbers.
-- **macOS** cannot match OS threads to the interpreter's thread ids, so threads show without names or CPU figures. Memory is `rss`, `vms`, USS and the page fault rate. IPC is the descriptor count, open files and sockets. Reading another process's memory needs root, so run sgrud with `sudo`.
+- **Windows** has thread names, per-thread CPU time and scheduler state from one `NtQuerySystemInformation` call per snapshot: a thread is `running`, `ready` (runnable, waiting for a CPU, which counts as on CPU like Linux's `R`) or `waiting` with the kernel's wait reason, and its context switches count as `timeslices`. Waiting threads are followed with Wait Chain Traversal in a background thread, since a traversal costs 5 to 40 milliseconds and setting it up a few hundred once: it spends at most `WAIT_CHAIN_DUTY` (10%) of wall time, traverses a thread again only once it has run or five seconds passed, and snapshots show the latest chain it found, so a chain appears a snapshot or two after the wait began. Memory is `rss`, `vms`, the peak working set, private bytes, USS and the page fault rate, plus the system's commit charge and the job object the process runs in, found by searching the handle tables of the process, its ancestors and sgrud for a job that holds it. A job created by a process sgrud cannot open, a container's say, shows as "in a job" without its limits. IPC is the handle count, by type, the named file mappings, open files and sockets, without descriptor numbers. `sgrud dump --minidump` writes a minidump.
+- **macOS** reads per-thread names, CPU times and run state through the target's Mach task port, which needs root, as reading the target's memory does; `task_for_pid` names threads by the same 64-bit id the interpreter uses. Without root threads show without names or CPU figures. Memory is `rss`, `vms`, USS and the page fault rate. IPC is the descriptor count, open files and sockets. Reading another process's memory needs root, so run sgrud with `sudo`.
 
 On Linux the memory details that come from `smaps_rollup` and `maps` (USS, PSS, huge pages, the brk heap, anonymous mappings and the shared memory of the IPC section) are read at most once a second, and less often for a large target, since reading them holds the target's memory map lock. Those figures can lag the others by up to that interval.
 
@@ -467,8 +507,9 @@ On Linux the memory details that come from `smaps_rollup` and `maps` (USS, PSS, 
 | --- | --- | --- | --- |
 | `Process.io` (`read_bytes`, `write_bytes`, `read_count`, `write_count` and their rates) | bytes that reached the storage layer, so page cache hits and pipes do not count, and read/write style calls of any kind | bytes and operations of every read and write: files, pipes and sockets alike | `None` |
 | `Process.ctx_switches`, `ctx_switch_rate` | the sum of the threads' `timeslices`, so threads that exited no longer count | for the whole process | for the whole process |
+| `Thread.timeslices`, `timeslice_rate` | see below | the thread's context switches | -1 / `None` |
 | `Process.sched_wait`, `sched_wait_percent` | seconds runnable but waiting for a CPU, summed over threads, and that time in percent of wall time, which can exceed 100 with several threads | `None` | `None` |
-| `Thread.sched_wait`, `sched_wait_percent`, `timeslices`, `timeslice_rate` | from `/proc/PID/task/TID/schedstat`: next to the thread's CPU share, a high wait share tells a starved thread from an idle one | `None` / -1 | `None` / -1 |
+| `Thread.sched_wait`, `sched_wait_percent`, `timeslices`, `timeslice_rate` | from `/proc/PID/task/TID/schedstat`: next to the thread's CPU share, a high wait share tells a starved thread from an idle one | `None`, timeslices see above | `None` / -1 |
 | `Cgroup.cpu_pressure`, `memory_pressure`, `io_pressure` | the cgroup v2 `*.pressure` files: `some` is the share of time at least one task waited for the resource, `full` the share all of them did, as 10, 60 and 300 second averages | `None` | `None` |
 
 None of the platforms splits a whole process's context switches cheaply into voluntary and involuntary ones; on Linux `sched_wait_percent` is the better sign of preemption. `format.activity_rows(process)` and `format.format_activity(process)` render these figures as `dump` shows them.
