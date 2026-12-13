@@ -183,7 +183,7 @@ def test_hotspots_gc_sites():
 
 
 def test_linux_maps_and_faults_parsing():
-    from sgrud.osproc import _linux_faults, _linux_maps
+    from sgrud.osproc.linux import _linux_faults, _linux_maps
 
     maps = """\
 00400000-00401000 r--p 00000000 08:01 1234       /usr/bin/python3.15
@@ -238,7 +238,7 @@ def test_memory_rows_skip_what_the_platform_lacks():
 
 
 def test_cgroup_parsing(tmp_path):
-    from sgrud.osproc import (
+    from sgrud.osproc.linux import (
         _cgroup_counters,
         _CgroupFiles,
         _cpu_list_size,
@@ -494,3 +494,26 @@ def test_ipc_counts_and_same_object():
     assert "first 4 listed" in lines[0]
     assert lines[1] == "shared   /dev/shm/psm_1 4.0 KiB   semaphores 1"
     assert lines[2] == "lock     flock write /tmp/x  WAITING for pid 42"
+
+
+def test_cached_rereads_once_due_and_stretches_with_cost():
+    from sgrud.osproc import Cached
+
+    now = {"t": 0.0, "perf": 0.0}
+    reads = []
+
+    def read():
+        reads.append(now["t"])
+        now["perf"] += 0.2  # every read takes 200 ms
+        return len(reads)
+
+    cache = Cached(1.0, cost_factor=10.0, clock=lambda: now["t"], timer=lambda: now["perf"])
+    assert cache.peek() is None and cache.due()
+    assert cache.get(read) == 1
+    now["t"] = 1.5
+    assert cache.get(read) == 1, "the 200 ms read stretched the interval to 2 s"
+    assert cache.get(read, refresh=False) == 1
+    now["t"] = 2.0
+    assert cache.get(read, refresh=False) == 1, "without refresh only a first read happens"
+    assert cache.get(read) == 2 and cache.peek() == 2
+    assert reads == [0.0, 2.0]

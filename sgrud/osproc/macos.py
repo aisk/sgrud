@@ -19,7 +19,8 @@ import ctypes
 import sys
 from typing import Any
 
-from .osproc import ThreadStat
+from ..models import Memory
+from .common import HAS_THREAD_STATS, ProcessExtra, PsutilBackend, ThreadStat
 
 _KERN_SUCCESS = 0
 _THREAD_IDENTIFIER_INFO = 4
@@ -140,3 +141,14 @@ def mach_threads(pid: int) -> dict[int, ThreadStat]:
     finally:
         lib.mach_port_deallocate(self_task, task.value)
     return out
+
+
+class MacBackend(PsutilBackend):
+    def process(self, mem: Any) -> ProcessExtra:
+        memory = Memory(
+            rss=mem.rss, vms=mem.vms, peak_rss=0, swap=0, data=0, shared=0, uss=self.uss()
+        )
+        return ProcessExtra(memory=memory, page_faults=mem.pfaults, major_faults=mem.pageins)
+
+    def threads(self, *, syscalls: bool) -> dict[int, ThreadStat]:
+        return mach_threads(self.pid) if HAS_THREAD_STATS else {}

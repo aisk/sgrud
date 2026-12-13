@@ -7,13 +7,15 @@ import sys
 import time
 from types import SimpleNamespace
 
+import psutil
 import pytest
 
-from sgrud import Monitor, osproc
+from sgrud import Monitor
 from sgrud.format import activity_rows, format_activity, format_snapshot, format_thread
 from sgrud.ipc import _linux_mappings, parse_shared_mappings
 from sgrud.models import Cgroup, IOCounters, Memory, Pressure, Process
-from sgrud.osproc import ThreadStat, parse_pressure, parse_schedstat
+from sgrud.osproc import ThreadStat
+from sgrud.osproc.linux import parse_pressure, parse_schedstat
 
 
 def _process(**overrides):
@@ -53,7 +55,7 @@ def test_parse_pressure():
 
 
 def test_pressure_is_read_from_a_v2_cgroup(tmp_path):
-    from sgrud.osproc import _CgroupFiles, _linux_cgroup
+    from sgrud.osproc.linux import _CgroupFiles, _linux_cgroup
 
     (tmp_path / "cpu.pressure").write_text(
         "some avg10=40.00 avg60=30.00 avg300=20.00 total=5000000\n"
@@ -88,7 +90,7 @@ def test_shared_mappings_come_from_the_maps_text():
 
 
 def test_linux_memory_from_the_cached_details():
-    from sgrud.osproc import _linux_memory
+    from sgrud.osproc.linux import _linux_memory
 
     status = "VmPeak:\t  20000 kB\nVmHWM:\t 9000 kB\nRssAnon:\t 6000 kB\nRssFile:\t 2000 kB\n"
     mem = SimpleNamespace(rss=8192000, vms=16384000, data=4096, shared=1024)
@@ -106,9 +108,13 @@ def test_linux_memory_from_the_cached_details():
 
 
 def test_memory_details_are_reread_at_a_bounded_duty_cycle(monkeypatch):
-    stats = osproc.ProcessStats(os.getpid())
+    from sgrud.osproc import linux
+
+    # The reads are faked, so the Linux backend runs anywhere.
+    monkeypatch.setattr(linux, "_linux_cgroup_files", lambda pid: None)
+    backend = linux.LinuxBackend(os.getpid(), psutil.Process())
     reads: list[str] = []
-    clock = {"now": 1000.0, "cost": 0.001}
+    clock = {"now": 1000.0, "cost": 0.001, "perf": 0.0}
 
     def read(path):
         reads.append(path.rsplit("/", 1)[-1])
@@ -117,33 +123,32 @@ def test_memory_details_are_reread_at_a_bounded_duty_cycle(monkeypatch):
             return "01000000-01100000 rw-p 00000000 00:00 0          [heap]\n"
         return "Pss:  100 kB\nAnonHugePages:  2048 kB\n"
 
-    clock["perf"] = 0.0
-    monkeypatch.setattr(osproc, "_read", read)
-    monkeypatch.setattr(osproc.time, "monotonic", lambda: clock["now"])
-    monkeypatch.setattr(osproc.time, "perf_counter", lambda: clock["perf"])
+    monkeypatch.setattr(linux, "_read", read)
+    backend._detail.clock = lambda: clock["now"]
+    backend._detail.timer = lambda: clock["perf"]
 
-    first = stats._memory_detail()
+    first = backend.memory_detail()
     assert reads == ["smaps_rollup", "maps"]
     assert first.brk == 0x100000 and first.rollup["AnonHugePages"] == 2048 << 10
     clock["now"] += 0.5
-    assert stats._memory_detail() is first and len(reads) == 2
+    assert backend.memory_detail() is first and len(reads) == 2
     # The ipc section reuses what the memory figures read, even when due.
     clock["now"] += 0.6
-    assert stats._memory_detail(refresh=False) is first and len(reads) == 2
-    second = stats._memory_detail()
+    assert backend.memory_detail(refresh=False) is first and len(reads) == 2
+    second = backend.memory_detail()
     assert second is not first and len(reads) == 4
 
     # A read that took 100 ms keeps the next one 5 s away, not 1 s.
     clock["cost"] = 0.1
     clock["now"] += 1.0
-    slow = stats._memory_detail()
-    assert slow.cost == pytest.approx(0.1) and len(reads) == 6
-    assert osproc.memory_detail_interval(slow.cost) == pytest.approx(5.0)
+    slow = backend.memory_detail()
+    assert backend._detail.cost == pytest.approx(0.1) and len(reads) == 6
+    assert linux.memory_detail_interval(0.1) == pytest.approx(5.0)
     clock["now"] += 4.9
-    assert stats._memory_detail() is slow
+    assert backend.memory_detail() is slow
     clock["now"] += 0.2
-    assert stats._memory_detail() is not slow and len(reads) == 8
-    assert osproc.memory_detail_interval(0.0) == osproc.MEMORY_DETAIL_INTERVAL
+    assert backend.memory_detail() is not slow and len(reads) == 8
+    assert linux.memory_detail_interval(0.0) == linux.MEMORY_DETAIL_INTERVAL
 
 
 def test_io_and_switches_of_a_real_process(target):

@@ -705,7 +705,7 @@ class IPC:
     partial: bool = False
     #: Handles by object type (``File``, ``Event``, ``Section``, ...),
     #: most numerous first (Windows). Refreshed less often than the rest,
-    #: see :data:`sgrud.osproc.HANDLE_TABLE_INTERVAL`.
+    #: see :data:`sgrud.osproc.windows.HANDLE_TABLE_INTERVAL`.
     handle_types: dict[str, int] = field(default_factory=dict)
 
     @property
