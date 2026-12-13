@@ -7,10 +7,10 @@ Everything the [README](../README.md) leaves out: each command and its options, 
 Every command except `ps`, `replay` and `diff` takes a target, which is one of:
 
 - a pid;
-- a name: any other word is matched, ignoring case, against the command lines of the Python processes `sgrud ps` lists. Exactly one match is attached to; several print the candidates and exit with status 2; none is an error. A name that is also a command (`watch`, say) needs the hidden default command spelled out: `sgrud top watch`;
+- a name: any other word is matched, ignoring case, against the command lines of the Python processes `sgrud ps` lists. Exactly one match is attached to; several open the process picker narrowed to them when sgrud runs in a terminal, and otherwise print the candidates and exit with status 2; none is an error. A name that is also a command (`watch`, say) needs the hidden default command spelled out: `sgrud top watch`;
 - `run -- CMD [ARGS...]`, which starts the command as a child and inspects that. Options go before `run --`, since everything after `--` is passed to the target untouched.
 
-`sgrud` with no arguments at all lists the Python processes, as `sgrud ps` does, followed by a hint on what to do next. `sgrud --version` prints the version.
+`sgrud` with no arguments at all opens a process picker in the terminal: the Python processes, refreshed every two seconds, with `/` to filter by command line, Enter to open the interface on the highlighted one and `q` or Esc to quit. With its input or output not a terminal it lists the processes instead, as `sgrud ps` does, followed by a hint on what to do next. `sgrud --version` prints the version.
 
 ### Exit status
 
@@ -18,7 +18,7 @@ Every command except `ps`, `replay` and `diff` takes a target, which is one of:
 | --- | --- |
 | 0 | the command did its job. For `dump` that means at least one snapshot was printed, for `profile` that the samples were reported or written, for `diagnose` that the findings were printed, whether or not there were any, for `watch` that it ended normally: the target exited, `--once` or `--max-captures` was reached, or Ctrl-C |
 | 1 | sgrud could not do its job: the target could not be found or attached to, an output path is not writable, the target refused the probe, or an error cut the command short. The message is one line on stderr starting with `sgrud:` |
-| 2 | a usage error, or a name that matches several processes (the candidates are listed on stderr) |
+| 2 | a usage error, or a name that matches several processes outside a terminal (the candidates are listed on stderr) |
 | 130 | Ctrl-C while attaching |
 
 The status never passes on the target's own exit code. When a target started with `run` exits on its own before sgrud is done, sgrud says so on stderr (`the target started with run exited with code 3`) and reports what it collected up to then, with status 0 when that was something.

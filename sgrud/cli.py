@@ -1062,7 +1062,7 @@ HANDLERS = {
 
 
 def _no_arguments() -> int:
-    """``sgrud`` alone: the processes there are to inspect, then how to inspect one."""
+    """``sgrud`` alone outside a terminal: the processes there are, then how to inspect one."""
     from .discover import find_pythons, format_processes
 
     print(format_processes(find_pythons(), width=_width()))
@@ -1074,12 +1074,30 @@ def _no_arguments() -> int:
     return 0
 
 
+def _interactive() -> bool:
+    """Whether a picker can take over the terminal: both ends are one."""
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def _pick(pattern: str = "") -> str | None:
+    from .tui.picker import pick_process
+
+    pid = pick_process(pattern)
+    return None if pid is None else str(pid)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     from .discover import AmbiguousTarget, format_processes
 
     argv = list(sys.argv[1:] if argv is None else argv)
     if not argv:
-        return _no_arguments()
+        if not _interactive():
+            return _no_arguments()
+        # In a terminal, pick a process and open the interface on it.
+        picked = _pick()
+        if picked is None:
+            return 0
+        argv = [picked]
     command_argv: list[str] = []
     if "--" in argv:
         cut = argv.index("--")
@@ -1095,7 +1113,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if hasattr(args, "target"):
             # Resolved once here, so each command attaches to a pid.
-            args.target = resolve_target(args.target)
+            try:
+                args.target = resolve_target(args.target)
+            except AmbiguousTarget as e:
+                if not _interactive():
+                    raise
+                picked = _pick(e.pattern)
+                if picked is None:
+                    return 0
+                args.target = picked
         return handler(args)
     except AmbiguousTarget as e:
         print(f"sgrud: {e}:", file=sys.stderr)

@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `sgrud` without arguments opens a process picker in a terminal: the Python processes,
+  refreshed every two seconds and filtered with `/`; Enter opens the interface on one. A name
+  that matches several processes opens the picker narrowed to them.
 - On Windows, threads carry the scheduler state (`running`, `ready`, `waiting`), the kernel's
   wait reason (`UserRequest`, `DelayExecution`, `WrQueue`, ...) as `Thread.syscall` and their
   context switches as `Thread.timeslices`, so wall mode marks threads on a CPU and the stuck

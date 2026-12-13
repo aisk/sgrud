@@ -307,6 +307,18 @@ def resolve_target(pattern: str, processes: Sequence[PythonProcess] | None = Non
 # -- text -----------------------------------------------------------------
 
 
+def access_label(p: PythonProcess) -> str:
+    """The access column: the access, or the other Python version that blocks it."""
+    if p.access != "version-mismatch":
+        return p.access
+    return "other build" if p.version == _own_version() else f"python {p.version or '?'}"
+
+
+def short_command(p: PythonProcess) -> str:
+    """The command line with the interpreter's path cut to its name, which says enough."""
+    return " ".join((os.path.basename(p.cmdline[0]), *p.cmdline[1:])) if p.cmdline else p.name
+
+
 def format_processes(
     processes: Sequence[PythonProcess], *, width: int | None = 100, brief: bool = False
 ) -> str:
@@ -324,17 +336,10 @@ def format_processes(
         prefix = f"{p.pid:>7} {user:<12} {human_duration(p.uptime):>7} {human_bytes(p.rss):>10}  "
         if not brief:
             cpu = "-" if p.cpu_percent is None else f"{p.cpu_percent:.1f}"
-            access = p.access
-            if p.access == "version-mismatch":
-                own = _own_version()
-                access = "other build" if p.version == own else f"python {p.version or '?'}"
-            prefix = prefix[:-2] + f" {cpu:>6}  {access:<12} "
+            prefix = prefix[:-2] + f" {cpu:>6}  {access_label(p):<12} "
         room = max(width - len(prefix), 20) if width is not None else None
-        # The interpreter's full path says little and takes the room; the
-        # match in resolve_target still sees it.
-        command = (
-            " ".join((os.path.basename(p.cmdline[0]), *p.cmdline[1:])) if p.cmdline else p.name
-        )
+        # The match in resolve_target still sees the interpreter's full path.
+        command = short_command(p)
         if room is not None and len(command) > room:
             command = command[: room - 3] + "..."
         lines.append(prefix + command)
@@ -346,9 +351,11 @@ def format_processes(
 __all__ = [
     "AmbiguousTarget",
     "PythonProcess",
+    "access_label",
     "find_pythons",
     "format_processes",
     "guess_version",
     "match",
     "resolve_target",
+    "short_command",
 ]
