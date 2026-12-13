@@ -574,3 +574,10 @@ def test_handles_rising_in_every_snapshot_name_the_type_that_grew():
 def test_handles_that_dip_are_not_growth():
     counts = [100, 400, 300, 600, 800]
     assert diagnose([snap(i, ipc=IPC(num_fds=n)) for i, n in enumerate(counts)]) == []
+
+
+def test_every_code_has_a_rule_and_every_rule_declares_its_codes():
+    from sgrud.diagnose import RULES
+
+    declared = [code for rule in RULES for code in getattr(rule, "codes")]  # noqa: B009
+    assert sorted(set(declared)) == sorted(CODES)

@@ -159,6 +159,35 @@ def diagnose(snapshots: Sequence[Snapshot], *, hotspots: Hotspots | None = None)
 # -- helpers --------------------------------------------------------------
 
 
+type Rule = Callable[[Sequence[Snapshot], "Hotspots | None"], list[Finding]]
+
+
+def _emits[R: Rule](*codes: str) -> Callable[[R], R]:
+    """Declare the :data:`CODES` a rule produces; a test holds them to the table."""
+
+    def mark(rule: R) -> R:
+        setattr(rule, "codes", codes)  # noqa: B010 (a function attribute)
+        return rule
+
+    return mark
+
+
+def _near_limit(pct: float | None, warning: float, critical: float) -> Severity | None:
+    """The severity of a use at ``pct`` percent of a limit, ``None`` below ``warning``."""
+    if pct is None or pct < warning:
+        return None
+    return "critical" if pct >= critical else "warning"
+
+
+def _rising(values: Sequence[float], snapshots: int, by: float) -> bool:
+    """Whether ``values`` never fell over at least ``snapshots`` and rose by ``by`` or more."""
+    return (
+        len(values) >= snapshots
+        and all(b >= a for a, b in zip(values, values[1:], strict=False))
+        and values[-1] - values[0] >= by
+    )
+
+
 def _where(f: Frame) -> str:
     """``func (dir/file.py:12)``."""
     if f.synthetic:
@@ -264,6 +293,7 @@ def _steps_span(steps: Sequence[_Step]) -> float:
     return steps[-1][0].timestamp - steps[0][0].timestamp
 
 
+@_emits("event-loop-blocked")
 def _event_loop_blocked(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     """A loop thread running one callback in consecutive snapshots, never in its selector."""
     out: list[Finding] = []
@@ -506,6 +536,7 @@ def _stuck_text(x: _Stuck) -> str:
     return text
 
 
+@_emits("wait-deadlock")
 def _wait_deadlock(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     """Threads whose wait chain Windows found to be a cycle, in the latest snapshot."""
     cycles = [
@@ -538,6 +569,7 @@ def _wait_deadlock(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list
     ]
 
 
+@_emits("possible-deadlock", "thread-stuck")
 def _threads_stuck(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     """Threads that did not move, and two or more of them stuck on locks or with the GIL free."""
     stuck = [x for x in _stuck_threads(snaps) if not _moved(hotspots, x.thread.tid)]
@@ -621,6 +653,7 @@ def _threads_stuck(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list
     return out
 
 
+@_emits("gil-contention")
 def _gil_contention(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     """Threads flagged as waiting for the GIL, on average over the snapshots."""
     with_stacks = [s for s in snaps if any(t.frames for t in s.threads)]
@@ -648,6 +681,7 @@ def _gil_contention(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> lis
 # -- garbage collection ---------------------------------------------------
 
 
+@_emits("gc-time", "gc-uncollectable", "gc-oldest-rate")
 def _gc_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     out: list[Finding] = []
     share = _mean(s.gc_time_share for s in snaps)
@@ -718,15 +752,16 @@ def _gc_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Find
 # -- memory ---------------------------------------------------------------
 
 
-def _memory_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+@_emits("memory-limit", "commit-limit")
+def _memory_limits(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     out: list[Finding] = []
     last = snaps[-1].process
     cg = last.cgroup
     pct = cg.memory_percent
-    if pct is not None and pct >= MEMORY_LIMIT_WARNING:
+    if severity := _near_limit(pct, MEMORY_LIMIT_WARNING, MEMORY_LIMIT_CRITICAL):
         out.append(
             Finding(
-                "critical" if pct >= MEMORY_LIMIT_CRITICAL else "warning",
+                severity,
                 "memory-limit",
                 f"cgroup memory at {pct:.0f}% of its limit",
                 f"The cgroup {cg.path or '?'} uses {human_bytes(cg.memory_usage)} of its "
@@ -738,10 +773,10 @@ def _memory_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[
     job = last.job
     if job is not None:
         pct = job.memory_percent
-        if pct is not None and pct >= MEMORY_LIMIT_WARNING:
+        if severity := _near_limit(pct, MEMORY_LIMIT_WARNING, MEMORY_LIMIT_CRITICAL):
             out.append(
                 Finding(
-                    "critical" if pct >= MEMORY_LIMIT_CRITICAL else "warning",
+                    severity,
                     "memory-limit",
                     f"job memory at {pct:.0f}% of its limit",
                     f"The job object the process runs in has {human_bytes(job.memory_usage)} "
@@ -752,10 +787,10 @@ def _memory_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[
             )
         if job.process_memory_limit and last.memory.data:
             pct = 100.0 * last.memory.data / job.process_memory_limit
-            if pct >= MEMORY_LIMIT_WARNING:
+            if severity := _near_limit(pct, MEMORY_LIMIT_WARNING, MEMORY_LIMIT_CRITICAL):
                 out.append(
                     Finding(
-                        "critical" if pct >= MEMORY_LIMIT_CRITICAL else "warning",
+                        severity,
                         "memory-limit",
                         f"process memory at {pct:.0f}% of its job's per-process limit",
                         f"The process has {human_bytes(last.memory.data)} private bytes "
@@ -767,10 +802,10 @@ def _memory_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[
     commit = last.commit
     if commit is not None:
         pct = commit.percent
-        if pct is not None and pct >= COMMIT_WARNING:
+        if severity := _near_limit(pct, COMMIT_WARNING, COMMIT_CRITICAL):
             out.append(
                 Finding(
-                    "critical" if pct >= COMMIT_CRITICAL else "warning",
+                    severity,
                     "commit-limit",
                     f"system commit charge at {pct:.0f}% of its limit",
                     f"Windows has {human_bytes(commit.total)} committed of a "
@@ -779,70 +814,87 @@ def _memory_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[
                     "process's allocations fail, whatever the free physical memory.",
                 )
             )
-    if cg.oom_kills > 0:
-        before = snaps[0].process.cgroup.oom_kills
-        grew = cg.oom_kills - before if before >= 0 else 0
-        out.append(
-            Finding(
-                "critical" if grew > 0 else "warning",
-                "oom-kills",
-                f"OOM killer took {cg.oom_kills} process{'es' if cg.oom_kills != 1 else ''}",
-                f"memory.events of the cgroup {cg.path or '?'} counts {cg.oom_kills} OOM kills"
-                + (f", {grew} during this window" if grew > 0 else " since the cgroup was created")
-                + ". They may have been other processes of the same cgroup.",
-            )
+    return out
+
+
+@_emits("oom-kills")
+def _oom_kills(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    cg = snaps[-1].process.cgroup
+    if cg.oom_kills <= 0:
+        return []
+    before = snaps[0].process.cgroup.oom_kills
+    grew = cg.oom_kills - before if before >= 0 else 0
+    return [
+        Finding(
+            "critical" if grew > 0 else "warning",
+            "oom-kills",
+            f"OOM killer took {cg.oom_kills} process{'es' if cg.oom_kills != 1 else ''}",
+            f"memory.events of the cgroup {cg.path or '?'} counts {cg.oom_kills} OOM kills"
+            + (f", {grew} during this window" if grew > 0 else " since the cgroup was created")
+            + ". They may have been other processes of the same cgroup.",
         )
-    swap = last.memory.swap
-    if swap > 0:
-        share = swap / last.memory.rss if last.memory.rss else 1.0
-        out.append(
-            Finding(
-                "warning" if share >= SWAP_SHARE_WARNING else "info",
-                "swap",
-                f"{human_bytes(swap)} swapped out",
-                f"{human_bytes(swap)} of the process's memory is in swap, against "
-                f"{human_bytes(last.memory.rss)} resident. Touching it costs a disk read.",
-            )
+    ]
+
+
+@_emits("swap")
+def _swap(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    memory = snaps[-1].process.memory
+    if memory.swap <= 0:
+        return []
+    share = memory.swap / memory.rss if memory.rss else 1.0
+    return [
+        Finding(
+            "warning" if share >= SWAP_SHARE_WARNING else "info",
+            "swap",
+            f"{human_bytes(memory.swap)} swapped out",
+            f"{human_bytes(memory.swap)} of the process's memory is in swap, against "
+            f"{human_bytes(memory.rss)} resident. Touching it costs a disk read.",
         )
+    ]
+
+
+@_emits("major-faults")
+def _major_faults(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     major = _mean(s.process.major_fault_rate for s in snaps)
-    if major is not None and major >= MAJOR_FAULT_RATE:
-        out.append(
-            Finding(
-                "warning",
-                "major-faults",
-                f"{major:.0f} major page faults per second",
-                f"The process took {major:.0f} major faults per second on average, each a page "
-                "read from disk (swap or a file mapping) before the thread could go on.",
-            )
+    if major is None or major < MAJOR_FAULT_RATE:
+        return []
+    return [
+        Finding(
+            "warning",
+            "major-faults",
+            f"{major:.0f} major page faults per second",
+            f"The process took {major:.0f} major faults per second on average, each a page "
+            "read from disk (swap or a file mapping) before the thread could go on.",
         )
+    ]
+
+
+@_emits("rss-growth")
+def _rss_growth(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     rss = [s.process.memory.rss for s in snaps]
     span = _span(snaps)
-    if (
-        len(rss) >= RSS_GROWTH_SNAPSHOTS
-        and all(b >= a for a, b in zip(rss, rss[1:], strict=False))
-        and rss[-1] - rss[0] >= RSS_GROWTH_BYTES
-        and span > 0
-    ):
-        grown = rss[-1] - rss[0]
-        slope = grown / span
-        out.append(
-            Finding(
-                "info",
-                "rss-growth",
-                f"RSS grew {human_bytes(grown)} at {human_bytes(round(slope))}/s",
-                f"RSS rose in every one of {len(rss)} snapshots over {human_duration(span)}, "
-                f"from {human_bytes(rss[0])} to {human_bytes(rss[-1])}, "
-                f"{human_bytes(round(slope))} per second. Growth over a short window can be a "
-                "cache warming up; watch it over a longer one before calling it a leak.",
-            )
+    if span <= 0 or not _rising(rss, RSS_GROWTH_SNAPSHOTS, RSS_GROWTH_BYTES):
+        return []
+    grown = rss[-1] - rss[0]
+    slope = grown / span
+    return [
+        Finding(
+            "info",
+            "rss-growth",
+            f"RSS grew {human_bytes(grown)} at {human_bytes(round(slope))}/s",
+            f"RSS rose in every one of {len(rss)} snapshots over {human_duration(span)}, "
+            f"from {human_bytes(rss[0])} to {human_bytes(rss[-1])}, "
+            f"{human_bytes(round(slope))} per second. Growth over a short window can be a "
+            "cache warming up; watch it over a longer one before calling it a leak.",
         )
-    return out
+    ]
 
 
 # -- CPU and pressure -----------------------------------------------------
 
 
-def _cpu_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+@_emits("cpu-throttled")
+def _cpu_throttled(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     out: list[Finding] = []
     last = snaps[-1].process
     throttled = _mean(s.process.cgroup.throttled_percent for s in snaps)
@@ -875,48 +927,61 @@ def _cpu_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Fin
                 + ". Threads wait out the rest of each interval once the job used its share.",
             )
         )
-    pr = last.priority
-    if pr is not None and (pr.efficiency_mode or pr.priority_class == "idle"):
-        busy = _mean(s.process.cpu_percent for s in snaps)
-        what = "efficiency mode (EcoQoS)" if pr.efficiency_mode else "idle priority class"
-        out.append(
-            Finding(
-                "warning" if busy is not None and busy >= BUSY_CPU_PERCENT else "info",
-                "efficiency-mode",
-                f"process runs in {what}",
-                f"The process is in {what}"
-                + (
-                    ", at idle priority"
-                    if pr.efficiency_mode and pr.priority_class == "idle"
-                    else ""
-                )
-                + (f" while using {busy:.0f}% CPU" if busy is not None else "")
-                + ". Windows runs such a process on efficient cores at a low clock and after "
-                "everything else, so it can run several times slower. Task Manager's "
-                "efficiency mode, a launcher or the program itself may have set it.",
-            )
+    return out
+
+
+@_emits("efficiency-mode")
+def _efficiency_mode(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    pr = snaps[-1].process.priority
+    if pr is None or not (pr.efficiency_mode or pr.priority_class == "idle"):
+        return []
+    busy = _mean(s.process.cpu_percent for s in snaps)
+    what = "efficiency mode (EcoQoS)" if pr.efficiency_mode else "idle priority class"
+    return [
+        Finding(
+            "warning" if busy is not None and busy >= BUSY_CPU_PERCENT else "info",
+            "efficiency-mode",
+            f"process runs in {what}",
+            f"The process is in {what}"
+            + (", at idle priority" if pr.efficiency_mode and pr.priority_class == "idle" else "")
+            + (f" while using {busy:.0f}% CPU" if busy is not None else "")
+            + ". Windows runs such a process on efficient cores at a low clock and after "
+            "everything else, so it can run several times slower. Task Manager's "
+            "efficiency mode, a launcher or the program itself may have set it.",
         )
+    ]
+
+
+@_emits("cpu-wait")
+def _cpu_wait(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     wait = _mean(s.process.sched_wait_percent for s in snaps)
-    if wait is not None and wait >= SCHED_WAIT_PERCENT:
-        worst = max(
-            (t for t in snaps[-1].threads if t.sched_wait_percent is not None),
-            key=lambda t: t.sched_wait_percent or 0.0,
-            default=None,
-        )
-        detail = (
-            f"The threads spent {wait:.0f}% of wall time (summed over threads) runnable but "
-            "waiting for a CPU."
-        )
-        if worst is not None and worst.sched_wait_percent:
-            detail += f" Most in {_label(worst)}: {worst.sched_wait_percent:.0f}%."
-        detail += " The machine or the process's CPU set has fewer free CPUs than it wants."
-        out.append(Finding("warning", "cpu-wait", f"{wait:.0f}% CPU wait", detail))
+    if wait is None or wait < SCHED_WAIT_PERCENT:
+        return []
+    worst = max(
+        (t for t in snaps[-1].threads if t.sched_wait_percent is not None),
+        key=lambda t: t.sched_wait_percent or 0.0,
+        default=None,
+    )
+    detail = (
+        f"The threads spent {wait:.0f}% of wall time (summed over threads) runnable but "
+        "waiting for a CPU."
+    )
+    if worst is not None and worst.sched_wait_percent:
+        detail += f" Most in {_label(worst)}: {worst.sched_wait_percent:.0f}%."
+    detail += " The machine or the process's CPU set has fewer free CPUs than it wants."
+    return [Finding("warning", "cpu-wait", f"{wait:.0f}% CPU wait", detail)]
+
+
+@_emits("cpu-pressure", "memory-pressure", "io-pressure")
+def _pressure(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    out: list[Finding] = []
+    cgroup = snaps[-1].process.cgroup
     for code, name, attr in (
         ("cpu-pressure", "CPU", "cpu_pressure"),
         ("memory-pressure", "memory", "memory_pressure"),
         ("io-pressure", "I/O", "io_pressure"),
     ):
-        p = getattr(last.cgroup, attr)
+        p = getattr(cgroup, attr)
         if p is None:
             continue
         full = p.full_avg10
@@ -927,7 +992,7 @@ def _cpu_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Fin
         else:
             continue
         detail = (
-            f"In the last 10 s at least one task of the cgroup {last.cgroup.path or '?'} was "
+            f"In the last 10 s at least one task of the cgroup {cgroup.path or '?'} was "
             f"stalled on {name} {p.some_avg10:.1f}% of the time"
         )
         if full is not None:
@@ -940,86 +1005,97 @@ def _cpu_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Fin
 # -- descriptors, pids, state ---------------------------------------------
 
 
-def _resource_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
-    out: list[Finding] = []
-    last = snaps[-1]
-    ipc = last.ipc
-    if ipc is not None and ipc.max_fds > 0:
-        pct = 100.0 * ipc.num_fds / ipc.max_fds
-        if pct >= FDS_WARNING:
-            counts = ", ".join(f"{kind} {n}" for kind, n in ipc.counts().items())
-            out.append(
-                Finding(
-                    "critical" if pct >= FDS_CRITICAL else "warning",
-                    "fds-limit",
-                    f"{ipc.num_fds} of {ipc.max_fds} descriptors in use",
-                    f"The process has {ipc.num_fds} descriptors open, {pct:.0f}% of its soft "
-                    f"RLIMIT_NOFILE of {ipc.max_fds}"
-                    + (f" ({counts})" if counts else "")
-                    + ". Past the limit open(), socket() and accept() fail with EMFILE.",
-                )
-            )
-    counts = [s.ipc.num_fds for s in snaps if s.ipc is not None]
-    if (
-        len(counts) >= HANDLE_GROWTH_SNAPSHOTS
-        and all(b >= a for a, b in zip(counts, counts[1:], strict=False))
-        and counts[-1] - counts[0] >= HANDLE_GROWTH_COUNT
-    ):
-        with_types = [s.ipc.handle_types for s in snaps if s.ipc is not None and s.ipc.handle_types]
-        what = "handles" if with_types else "descriptors"
-        detail = (
-            f"The process's {what} rose in every one of {len(counts)} snapshots over "
-            f"{human_duration(_span(snaps))}, from {counts[0]:,} to {counts[-1]:,}."
+@_emits("fds-limit")
+def _fds_limit(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    ipc = snaps[-1].ipc
+    if ipc is None or ipc.max_fds <= 0:
+        return []
+    pct = 100.0 * ipc.num_fds / ipc.max_fds
+    severity = _near_limit(pct, FDS_WARNING, FDS_CRITICAL)
+    if severity is None:
+        return []
+    counts = ", ".join(f"{kind} {n}" for kind, n in ipc.counts().items())
+    return [
+        Finding(
+            severity,
+            "fds-limit",
+            f"{ipc.num_fds} of {ipc.max_fds} descriptors in use",
+            f"The process has {ipc.num_fds} descriptors open, {pct:.0f}% of its soft "
+            f"RLIMIT_NOFILE of {ipc.max_fds}"
+            + (f" ({counts})" if counts else "")
+            + ". Past the limit open(), socket() and accept() fail with EMFILE.",
         )
-        if len(with_types) >= 2:
-            first, latest = with_types[0], with_types[-1]
-            grown = sorted(
-                ((n - first.get(name, 0), name) for name, n in latest.items()), reverse=True
-            )
-            grown = [(d, name) for d, name in grown if d > 0][:3]
-            if grown:
-                detail += " Most growth: " + ", ".join(f"{name} +{d:,}" for d, name in grown) + "."
-        detail += " A steady climb is usually a leak: objects opened and never closed."
+    ]
+
+
+@_emits("handle-growth")
+def _handle_growth(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    counts = [s.ipc.num_fds for s in snaps if s.ipc is not None]
+    if not _rising(counts, HANDLE_GROWTH_SNAPSHOTS, HANDLE_GROWTH_COUNT):
+        return []
+    with_types = [s.ipc.handle_types for s in snaps if s.ipc is not None and s.ipc.handle_types]
+    what = "handles" if with_types else "descriptors"
+    detail = (
+        f"The process's {what} rose in every one of {len(counts)} snapshots over "
+        f"{human_duration(_span(snaps))}, from {counts[0]:,} to {counts[-1]:,}."
+    )
+    if len(with_types) >= 2:
+        first, latest = with_types[0], with_types[-1]
+        grown = sorted(((n - first.get(name, 0), name) for name, n in latest.items()), reverse=True)
+        grown = [(d, name) for d, name in grown if d > 0][:3]
+        if grown:
+            detail += " Most growth: " + ", ".join(f"{name} +{d:,}" for d, name in grown) + "."
+    detail += " A steady climb is usually a leak: objects opened and never closed."
+    return [Finding("info", "handle-growth", f"{what} grew by {counts[-1] - counts[0]:,}", detail)]
+
+
+@_emits("file-lock-wait")
+def _file_lock_wait(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    ipc = snaps[-1].ipc
+    out: list[Finding] = []
+    for lock in ipc.locks if ipc is not None else ():
+        if not lock.waiting:
+            continue
+        holder = f"pid {lock.holder}" if lock.holder > 0 else "an unknown process"
         out.append(
             Finding(
-                "info",
-                "handle-growth",
-                f"{what} grew by {counts[-1] - counts[0]:,}",
-                detail,
+                "warning",
+                "file-lock-wait",
+                f"waiting for a {lock.kind} lock held by {holder}",
+                f"The process is blocked on a {lock.mode} {lock.kind} lock of "
+                f"{lock.path or lock.inode}, which {holder} holds.",
             )
         )
-    if ipc is not None:
-        for lock in ipc.locks:
-            if not lock.waiting:
-                continue
-            holder = f"pid {lock.holder}" if lock.holder > 0 else "an unknown process"
-            out.append(
-                Finding(
-                    "warning",
-                    "file-lock-wait",
-                    f"waiting for a {lock.kind} lock held by {holder}",
-                    f"The process is blocked on a {lock.mode} {lock.kind} lock of "
-                    f"{lock.path or lock.inode}, which {holder} holds.",
-                )
-            )
-    p = last.process
+    return out
+
+
+@_emits("pids-limit")
+def _pids_limit(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    p = snaps[-1].process
     cg = p.cgroup
-    if cg.pids_max > 0:
-        used = max(cg.pids_current, p.num_threads)
-        pct = 100.0 * used / cg.pids_max
-        if pct >= PIDS_WARNING:
-            out.append(
-                Finding(
-                    "critical" if pct >= PIDS_CRITICAL else "warning",
-                    "pids-limit",
-                    f"{used} of {cg.pids_max} pids in use",
-                    f"The cgroup {cg.path or '?'} runs {cg.pids_current} tasks (threads count) "
-                    f"against pids.max {cg.pids_max}; this process has {p.num_threads} threads. "
-                    "At the limit starting a thread or a process fails.",
-                )
-            )
+    if cg.pids_max <= 0:
+        return []
+    used = max(cg.pids_current, p.num_threads)
+    severity = _near_limit(100.0 * used / cg.pids_max, PIDS_WARNING, PIDS_CRITICAL)
+    if severity is None:
+        return []
+    return [
+        Finding(
+            severity,
+            "pids-limit",
+            f"{used} of {cg.pids_max} pids in use",
+            f"The cgroup {cg.path or '?'} runs {cg.pids_current} tasks (threads count) "
+            f"against pids.max {cg.pids_max}; this process has {p.num_threads} threads. "
+            "At the limit starting a thread or a process fails.",
+        )
+    ]
+
+
+@_emits("process-state")
+def _process_state(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    p = snaps[-1].process
     if p.state in ("zombie", "dead"):
-        out.append(
+        return [
             Finding(
                 "critical",
                 "process-state",
@@ -1027,9 +1103,9 @@ def _resource_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> lis
                 f"The kernel reports pid {p.pid} as {p.state}: it has exited and its parent "
                 "has not collected its status.",
             )
-        )
-    elif p.state in ("stopped", "tracing-stop"):
-        out.append(
+        ]
+    if p.state in ("stopped", "tracing-stop"):
+        return [
             Finding(
                 "warning",
                 "process-state",
@@ -1037,8 +1113,8 @@ def _resource_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> lis
                 f"The kernel reports pid {p.pid} as {p.state}: it runs no code until it is "
                 "continued (SIGCONT) or its debugger lets it go.",
             )
-        )
-    return out
+        ]
+    return []
 
 
 # -- what could not be checked --------------------------------------------
@@ -1054,6 +1130,7 @@ _SECTION_RULES = {
 }
 
 
+@_emits("not-checked")
 def _not_checked(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
     """Sections that failed in every snapshot, so their rules saw nothing."""
     failed = set(snaps[0].errors)
@@ -1087,18 +1164,27 @@ def _not_checked(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[F
     ]
 
 
-type Rule = Callable[[Sequence[Snapshot], "Hotspots | None"], list[Finding]]
-
 #: The rules :func:`diagnose` runs, in the order findings of one severity come out.
 RULES: tuple[Rule, ...] = (
     _wait_deadlock,
-    _resource_rules,
+    _fds_limit,
+    _handle_growth,
+    _file_lock_wait,
+    _pids_limit,
+    _process_state,
     _event_loop_blocked,
     _threads_stuck,
     _gil_contention,
     _gc_rules,
-    _memory_rules,
-    _cpu_rules,
+    _memory_limits,
+    _oom_kills,
+    _swap,
+    _major_faults,
+    _rss_growth,
+    _cpu_throttled,
+    _efficiency_mode,
+    _cpu_wait,
+    _pressure,
     _not_checked,
 )
 

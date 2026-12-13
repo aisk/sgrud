@@ -418,7 +418,8 @@ with Monitor.attach(pid) as m:  # or Monitor.spawn(["python", "app.py"])
     )
     print([(c.pid, c.python, c.rss) for c in snap.children])
     print(snap.ipc.num_fds, snap.ipc.locks, [(f.fd, f.kind, f.target) for f in snap.ipc.files])
-    print([(t.name, t.kernel_wait) for t in snap.threads if t.kernel_wait])  # syscall or wait reason
+    # The system call (Linux) or the wait reason (Windows) of each blocked thread.
+    print([(t.name, t.kernel_wait) for t in snap.threads if t.kernel_wait])
     print([t.wait_chain.describe() for t in snap.threads if t.wait_chain])  # Windows
     print(snap.process.job, snap.process.commit, snap.process.priority)  # Windows
     print(snap.ipc.handle_types)  # Windows: handles by object type
