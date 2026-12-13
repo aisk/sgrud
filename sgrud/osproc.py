@@ -15,8 +15,11 @@ what psutil exposes, so it is platform specific:
   it and ``maps`` are refreshed at a bounded duty cycle, see
   :data:`MEMORY_DETAIL_INTERVAL`. The other reads cost well under a
   millisecond together.
-- Windows: psutil lists threads with CPU times and ``GetThreadDescription``
-  adds the name. Windows has no cheap per-thread scheduler state.
+- Windows: one ``NtQuerySystemInformation`` call lists every thread with
+  its CPU times, scheduler state, wait reason and context switches, and
+  ``GetThreadDescription`` adds the name. Waiting threads are followed
+  with Wait Chain Traversal. The job object, the system's commit charge,
+  the priority and the handle table come from :mod:`sgrud.winapi`.
 - macOS: psutil numbers threads by index rather than by the id that
   ``_remote_debugging`` reports, so there are no per-thread figures at all
   and the thread list comes from the interpreter instead.
@@ -38,7 +41,18 @@ from typing import Any
 import psutil
 
 from .errors import NotSupported
-from .models import IPC, Cgroup, IOCounters, Memory, MemoryLimits, Pressure
+from .models import (
+    IPC,
+    Cgroup,
+    Commit,
+    IOCounters,
+    Job,
+    Memory,
+    MemoryLimits,
+    Pressure,
+    Priority,
+    WaitChain,
+)
 
 LINUX = sys.platform.startswith("linux")
 MACOS = sys.platform == "darwin"
@@ -48,6 +62,18 @@ WINDOWS = sys.platform == "win32"
 HAS_THREAD_STATS = not MACOS
 
 _CLK_TCK = os.sysconf("SC_CLK_TCK") if LINUX else 100
+
+#: Thread states that count as on a CPU: running, or runnable and about to
+#: be. Linux reports both as ``running``; Windows tells them apart.
+RUNNABLE_STATES = frozenset({"running", "ready", "standby", "deferred-ready"})
+
+
+def wait_reason_name(reason: int) -> str:
+    """The name of a Windows ``KWAIT_REASON``, ``wait N`` for one sgrud does not know."""
+    from .winapi import WAIT_REASONS
+
+    return WAIT_REASONS.get(reason, f"wait {reason}")
+
 
 # Linux scheduler state letters, spelled the way psutil spells process states.
 _LINUX_STATES = {
@@ -95,6 +121,25 @@ def memory_detail_interval(cost: float) -> float:
     return max(MEMORY_DETAIL_INTERVAL, MEMORY_DETAIL_COST_FACTOR * cost)
 
 
+#: How often the Windows handle table is counted by type and its named
+#: file mappings resolved, stretched like the memory details to
+#: :data:`MEMORY_DETAIL_COST_FACTOR` times what the last read took.
+HANDLE_TABLE_INTERVAL = 5.0
+#: How often the commit charge and priority are reread on Windows.
+WINDOWS_PROCESS_INTERVAL = 1.0
+#: How often a process Windows says is in a job is searched again for its
+#: job handles while none was found.
+JOB_SEARCH_INTERVAL = 60.0
+#: A waiting thread's wait chain is reused while its context switch count
+#: stands still, for at most this long.
+WAIT_CHAIN_INTERVAL = 5.0
+#: A traversal costs 5 to 40 milliseconds per thread, and opening the
+#: session a few hundred once, so they run in a background thread that
+#: spends at most this share of wall time on them. Snapshots use the
+#: latest chains it found.
+WAIT_CHAIN_DUTY = 0.1
+
+
 @dataclass(frozen=True, slots=True)
 class ProcessStat:
     exe: str
@@ -114,6 +159,10 @@ class ProcessStat:
     #: Context switches of the whole process, -1 where unknown. Linux
     #: keeps them per thread only, see :attr:`ThreadStat.timeslices`.
     ctx_switches: int = -1
+    #: Windows only, ``None`` elsewhere.
+    job: Job | None = None
+    commit: Commit | None = None
+    priority: Priority | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +196,10 @@ class ThreadStat:
     #: the thread was put on a CPU, -1 where unknown.
     sched_wait: float | None = None
     timeslices: int = -1
+    #: Windows: the ``KWAIT_REASON`` of a waiting thread, -1 otherwise, and
+    #: what Wait Chain Traversal found it waiting for.
+    wait_reason: int = -1
+    wait_chain: WaitChain | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,6 +264,12 @@ class ProcessStats:
         self._connections: tuple[float, list[Any]] = (float("-inf"), [])
         self._cgroup: _CgroupFiles | None = _linux_cgroup_files(pid) if LINUX else None
         self._detail: _MemoryDetail | None = None
+        self._windows: _WindowsState | None = _WindowsState() if WINDOWS else None
+
+    def close(self) -> None:
+        """Release what is held open between snapshots (Windows job handles)."""
+        if self._windows is not None:
+            self._windows.close()
 
     def is_running(self) -> bool:
         """Whether the process exists and its pid has not been recycled."""
@@ -243,7 +302,12 @@ class ProcessStats:
             return value
 
         maps = self._memory_detail(refresh=False).maps if LINUX else None
-        return read_ipc(self._proc, related, cached, maps=maps)
+        info = read_ipc(self._proc, related, cached, maps=maps)
+        if self._windows is not None:
+            table = self._windows.handle_table(self.pid)
+            if table is not None:
+                info = replace(info, handle_types=table.types, mappings=table.sections)
+        return info
 
     def _memory_detail(self, *, refresh: bool = True) -> _MemoryDetail:
         """``smaps_rollup`` and ``maps``, reread only once they are due.
@@ -302,6 +366,7 @@ class ProcessStats:
         except psutil.NoSuchProcess as e:
             raise ProcessLookupError(self.pid) from e
         cgroup, cpus_allowed = Cgroup(), 0
+        job = commit = priority = None
         if LINUX:
             status = _read(f"/proc/{self.pid}/status")
             detail = self._memory_detail()
@@ -321,6 +386,8 @@ class ProcessStats:
                 uss=self._uss_cached(),
             )
             faults, major, limits = mem.num_page_faults, 0, MemoryLimits()
+            assert self._windows is not None
+            job, commit, priority = self._windows.process(self.pid, self._proc)
         else:
             memory = Memory(
                 rss=mem.rss,
@@ -347,6 +414,9 @@ class ProcessStats:
             cpus_allowed=cpus_allowed,
             io=io,
             ctx_switches=ctx_switches,
+            job=job,
+            commit=commit,
+            priority=priority,
         )
 
     def _uss_cached(self) -> int:
@@ -414,6 +484,10 @@ class ProcessStats:
             return _linux_threads(self.pid, syscalls)
         if not HAS_THREAD_STATS:
             return {}
+        if self._windows is not None:
+            threads = self._windows.threads(self.pid, chains=syscalls)
+            if threads is not None:
+                return threads
         try:
             raw = self._proc.threads()
         except psutil.NoSuchProcess as e:
@@ -887,6 +961,166 @@ def _linux_threads(pid: int, syscalls: bool = True) -> dict[int, ThreadStat]:
 
 
 # -- Windows -----------------------------------------------------------
+
+
+class _WaitChains:
+    """Traverses wait chains in a background thread, so snapshots never wait for one.
+
+    :meth:`get` returns what the last traversal of a thread found and
+    queues a new one when that is stale: the thread has run since (its
+    context switches moved) or :data:`WAIT_CHAIN_INTERVAL` passed. The
+    worker sleeps between traversals to stay under :data:`WAIT_CHAIN_DUTY`.
+    """
+
+    def __init__(self, api: Any) -> None:
+        import queue
+        import threading
+
+        self._api = api
+        self._lock = threading.Lock()
+        #: tid -> (context switches, monotonic time, chain) of the last traversal.
+        self._done: dict[int, tuple[int, float, WaitChain | None]] = {}
+        self._pending: set[int] = set()
+        self._queue: queue.SimpleQueue[tuple[int, int] | None] = queue.SimpleQueue()
+        self._worker = threading.Thread(target=self._run, name="sgrud-wait-chains", daemon=True)
+        self._worker.start()
+
+    def _run(self) -> None:
+        while True:
+            item = self._queue.get()
+            if item is None:
+                return
+            tid, switches = item
+            started = time.perf_counter()
+            chain = _guarded(lambda tid=tid: self._api.wait_chain(tid))
+            cost = time.perf_counter() - started
+            with self._lock:
+                self._pending.discard(tid)
+                self._done[tid] = (switches, time.monotonic(), chain)
+            time.sleep(cost * (1 / WAIT_CHAIN_DUTY - 1))
+
+    def get(self, tid: int, switches: int, now: float) -> WaitChain | None:
+        with self._lock:
+            done = self._done.get(tid)
+            stale = done is None or done[0] != switches or now - done[1] >= WAIT_CHAIN_INTERVAL
+            if stale and tid not in self._pending:
+                self._pending.add(tid)
+                self._queue.put((tid, switches))
+            return done[2] if done is not None else None
+
+    def keep(self, tids: Iterable[int]) -> None:
+        """Forget the threads not in ``tids``, which have exited."""
+        alive = set(tids)
+        with self._lock:
+            for gone in set(self._done) - alive:
+                del self._done[gone]
+
+    def close(self) -> None:
+        self._queue.put(None)
+
+
+class _WindowsState:
+    """What :class:`ProcessStats` keeps between snapshots on Windows, with its caches."""
+
+    def __init__(self) -> None:
+        from . import winapi
+
+        self._api = winapi
+        self._threads = winapi.SystemThreads()
+        self._process: tuple[float, Commit | None, Priority | None] = (float("-inf"), None, None)
+        self._jobs: winapi.JobHandles | None = None
+        self._job_search = float("-inf")
+        self._handles: tuple[float, float, winapi.HandleTable | None] = (float("-inf"), 0.0, None)
+        self._chains: _WaitChains | None = None
+
+    def close(self) -> None:
+        if self._jobs is not None:
+            self._jobs.close()
+            self._jobs = None
+        if self._chains is not None:
+            self._chains.close()
+            self._chains = None
+
+    def process(
+        self, pid: int, proc: psutil.Process
+    ) -> tuple[Job | None, Commit | None, Priority | None]:
+        now = time.monotonic()
+        stamp, commit, priority = self._process
+        if now - stamp >= WINDOWS_PROCESS_INTERVAL:
+            commit = _guarded(self._api.system_commit)
+            priority = _guarded(lambda: self._api.priority(pid))
+            self._process = (now, commit, priority)
+        return self._job(pid, proc, now), commit, priority
+
+    def _job(self, pid: int, proc: psutil.Process, now: float) -> Job | None:
+        jobs = self._jobs
+        if jobs is None or (not jobs.handles and now - self._job_search >= JOB_SEARCH_INTERVAL):
+            if _guarded(lambda: self._api.in_job(pid)) is not True:
+                return None
+            try:
+                ancestors = [p.pid for p in proc.parents()]
+            except psutil.Error:
+                ancestors = []
+            if jobs is not None:
+                jobs.close()
+            jobs = self._jobs = _guarded(lambda: self._api.JobHandles(pid, ancestors))
+            self._job_search = now
+            if jobs is None:
+                return Job(in_job=True)
+        return _guarded(jobs.query) or Job(in_job=True)
+
+    def handle_table(self, pid: int) -> Any:
+        now = time.monotonic()
+        stamp, cost, table = self._handles
+        if now - stamp >= max(HANDLE_TABLE_INTERVAL, MEMORY_DETAIL_COST_FACTOR * cost):
+            started = time.perf_counter()
+            table = _guarded(lambda: self._api.handle_table(pid))
+            self._handles = (now, time.perf_counter() - started, table)
+        return table
+
+    def threads(self, pid: int, *, chains: bool) -> dict[int, ThreadStat] | None:
+        try:
+            raw = self._threads.threads(pid)
+        except OSError:
+            return None
+        if raw is None:
+            raise ProcessLookupError(pid)
+        now = time.monotonic()
+        if chains and self._chains is None:
+            self._chains = _WaitChains(self._api)
+        out: dict[int, ThreadStat] = {}
+        for tid, t in raw.items():
+            chain = None
+            if self._chains is not None and chains and t.wait_reason in _CHAIN_WAIT_REASONS:
+                chain = self._chains.get(tid, t.context_switches, now)
+            out[tid] = ThreadStat(
+                tid=tid,
+                name=_windows_thread_name(tid),
+                state=t.state,
+                utime=t.user_time,
+                stime=t.kernel_time,
+                timeslices=t.context_switches,
+                wait_reason=t.wait_reason,
+                wait_chain=chain,
+            )
+        if self._chains is not None:
+            self._chains.keep(out)
+        return out
+
+
+#: Wait reasons of a thread waiting on something Wait Chain Traversal may
+#: name: a handle, an ALPC reply, a critical section or SRW lock. Sleeps,
+#: I/O completion ports and suspended threads are left alone.
+_CHAIN_WAIT_REASONS = frozenset({0, 6, 7, 13, 17, 21, 27, 28, 29, 34, 35, 37})
+
+
+def _guarded(fn: Callable[[], Any]) -> Any:
+    """``fn()``, None when the Windows API refuses."""
+    try:
+        return fn()
+    except OSError, ValueError, AttributeError:
+        return None
+
 
 _kernel32: Any = None
 

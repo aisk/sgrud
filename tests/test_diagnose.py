@@ -15,16 +15,21 @@ from sgrud.diagnose import (
 from sgrud.models import (
     IPC,
     Cgroup,
+    Commit,
     FileLock,
     Frame,
     GCGeneration,
+    Job,
     Memory,
     Pressure,
+    Priority,
     Process,
     Snapshot,
     Syscall,
     Thread,
     ThreadStatus,
+    WaitChain,
+    WaitNode,
 )
 from sgrud.profile import Hotspots
 
@@ -457,3 +462,115 @@ def test_a_section_that_failed_only_once_is_not_reported():
     assert diagnose(snaps) == []
     (finding,) = diagnose([snap(0, errors={"gc": "x"}), snap(1, errors={"gc": "y"})])
     assert "gc" in finding.title and "y" in finding.detail
+
+
+# -- Windows ----------------------------------------------------------------
+
+
+def _mutex_chain(own: int, other: int, *, cycle: bool) -> WaitChain:
+    return WaitChain(
+        (
+            WaitNode("mutex", "owned", "m2"),
+            WaitNode("thread", "blocked", pid=42, tid=other),
+            WaitNode("mutex", "owned", "m1"),
+            WaitNode("thread", "blocked", pid=42, tid=own),
+        ),
+        cycle=cycle,
+    )
+
+
+def test_a_wait_cycle_is_a_critical_deadlock():
+    t1 = thread(1, LOCKED_A, wait_chain=_mutex_chain(1, 2, cycle=True))
+    t2 = thread(2, LOCKED_B, wait_chain=_mutex_chain(2, 1, cycle=True))
+    findings = diagnose([snap(0, [t1, t2])])
+    assert codes(findings) == ["wait-deadlock"]
+    assert findings[0].severity == "critical"
+    assert "mutex 'm2' (owned)" in findings[0].detail and "(cycle)" in findings[0].detail
+
+
+def test_threads_in_a_wait_cycle_are_not_also_reported_as_stuck():
+    t1 = thread(1, LOCKED_A, wait_chain=_mutex_chain(1, 2, cycle=True))
+    t2 = thread(2, LOCKED_B, wait_chain=_mutex_chain(2, 1, cycle=True))
+    assert codes(diagnose(stuck_series(t1, t2))) == ["wait-deadlock"]
+
+
+def test_a_wait_chain_through_another_process_names_it():
+    chain = WaitChain(
+        (WaitNode("mutex", "owned", "m"), WaitNode("thread", "blocked", pid=777, tid=9)),
+        cycle=True,
+    )
+    (finding,) = diagnose([snap(0, [thread(1, LOCKED_A, wait_chain=chain)])])
+    assert "pid 777" in finding.detail
+
+
+def test_a_wait_on_a_mutex_corroborates_a_lock():
+    chain = _mutex_chain(1, 2, cycle=False)
+    findings = diagnose(
+        stuck_series(thread(1, LOCKED_A, wait_chain=chain), thread(2, LOCKED_B, wait_chain=chain))
+    )
+    (finding,) = findings
+    assert (finding.code, finding.severity) == ("possible-deadlock", "warning")
+    assert "waiting for mutex" in finding.detail
+
+
+@pytest.mark.parametrize("reason", ["DelayExecution", "WrQueue", "WrUserRequest"])
+def test_windows_idle_wait_reasons_are_not_stuck(reason):
+    assert diagnose(stuck_series(thread(1, LOCKED_A, syscall=Syscall(reason, 4)))) == []
+
+
+def test_job_memory_near_its_limit():
+    job = Job(in_job=True, memory_limit=100 << 20, memory_usage=98 << 20)
+    (finding,) = diagnose([snap(0, process=process(job=job))])
+    assert (finding.code, finding.severity) == ("memory-limit", "critical")
+    assert finding.title == "job memory at 98% of its limit"
+
+
+def test_process_near_its_jobs_per_process_limit():
+    memory = Memory(rss=0, vms=0, peak_rss=0, swap=0, data=95 << 20, shared=0)
+    job = Job(in_job=True, process_memory_limit=100 << 20)
+    (finding,) = diagnose([snap(0, process=process(job=job, memory=memory))])
+    assert (finding.code, finding.severity) == ("memory-limit", "warning")
+
+
+def test_a_job_without_limits_says_nothing():
+    assert diagnose([snap(0, process=process(job=Job(in_job=True, memory_usage=1 << 30)))]) == []
+
+
+def test_commit_charge_near_the_limit():
+    p = process(commit=Commit(total=95, limit=100))
+    (finding,) = diagnose([snap(0, process=p)])
+    assert (finding.code, finding.severity) == ("commit-limit", "warning")
+    assert diagnose([snap(0, process=process(commit=Commit(total=50, limit=100)))]) == []
+
+
+def test_efficiency_mode_is_a_warning_when_the_process_is_busy():
+    busy = process(priority=Priority("normal", efficiency_mode=True), cpu_percent=90.0)
+    (finding,) = diagnose([snap(0, process=busy)])
+    assert (finding.code, finding.severity) == ("efficiency-mode", "warning")
+    idle = process(priority=Priority("idle"), cpu_percent=0.0)
+    (finding,) = diagnose([snap(0, process=idle)])
+    assert (finding.code, finding.severity) == ("efficiency-mode", "info")
+    assert diagnose([snap(0, process=process(priority=Priority("normal")))]) == []
+
+
+def test_threads_waiting_for_the_job_cpu_rate_are_throttled():
+    rate = Syscall("WrCpuRateControl", 24)
+    p = process(job=Job(in_job=True, cpu_rate=0.5, cpu_hard_cap=True))
+    (finding,) = diagnose([snap(0, [thread(1, LOCKED_A, syscall=rate)], process=p)])
+    assert finding.code == "cpu-throttled"
+    assert "0.5 cores" in finding.detail
+
+
+def test_handles_rising_in_every_snapshot_name_the_type_that_grew():
+    snaps = [
+        snap(i, ipc=IPC(num_fds=100 + 100 * i, handle_types={"Event": 50 + 100 * i, "File": 50}))
+        for i in range(5)
+    ]
+    (finding,) = diagnose(snaps)
+    assert (finding.code, finding.severity) == ("handle-growth", "info")
+    assert "Event +400" in finding.detail and "handles" in finding.title
+
+
+def test_handles_that_dip_are_not_growth():
+    counts = [100, 400, 300, 600, 800]
+    assert diagnose([snap(i, ipc=IPC(num_fds=n)) for i, n in enumerate(counts)]) == []

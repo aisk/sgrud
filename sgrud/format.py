@@ -12,6 +12,7 @@ from .models import (
     Cgroup,
     ChildProcess,
     Frame,
+    Job,
     OpenFile,
     Pressure,
     Process,
@@ -83,6 +84,8 @@ def format_thread(t: Thread, *, frames: bool = True, max_frames: int | None = No
     if t.syscall is not None:
         head += f"  in {t.syscall.describe()}"
     lines = [head]
+    if t.wait_chain is not None:
+        lines.append(f"    waits for {t.wait_chain.describe()}")
     if frames:
         shown = t.frames if max_frames is None else t.frames[:max_frames]
         lines.extend(format_frames(shown))
@@ -172,7 +175,51 @@ def memory_rows(p: Process) -> list[tuple[str, list[tuple[str, str]]]]:
         limits.append(("cpus", str(p.cpus_allowed)))
     rows.append(("limits", limits))
     rows.append(("cgroup", cgroup_cells(p.cgroup)))
+    if p.job is not None:
+        rows.append(("job", job_cells(p.job)))
+    if p.commit is not None and p.commit.limit:
+        pct = p.commit.percent
+        rows.append(
+            (
+                "commit",
+                [
+                    ("", f"{human_bytes(p.commit.total)} of {human_bytes(p.commit.limit)}"),
+                    ("used", f"{pct:.0f}%" if pct is not None else "?"),
+                    ("this process", human_bytes(m.data)),
+                ],
+            )
+        )
     return [(label, pairs) for label, pairs in rows if pairs]
+
+
+def job_cells(job: Job) -> list[tuple[str, str]]:
+    """The job object's figures worth a cell, "in a job" alone when it could not be opened."""
+    cells: list[tuple[str, str]] = []
+    if job.memory_limit:
+        cells.append(
+            ("memory", f"{human_bytes(job.memory_usage)} of {human_bytes(job.memory_limit)}")
+        )
+        pct = job.memory_percent
+        if pct is not None:
+            cells.append(("used", f"{pct:.0f}%"))
+    elif job.memory_usage:
+        cells.append(("memory", human_bytes(job.memory_usage)))
+    if job.process_memory_limit:
+        cells.append(("per process", human_bytes(job.process_memory_limit)))
+    if job.cpu_rate:
+        cells.append(
+            ("cpu", f"{job.cpu_rate:.2g} cores" + (" hard cap" if job.cpu_hard_cap else ""))
+        )
+    elif job.cpu_weight:
+        cells.append(("cpu weight", str(job.cpu_weight)))
+    if job.process_limit:
+        cells.append(("processes", f"{job.active_processes} of {job.process_limit}"))
+    elif job.active_processes:
+        cells.append(("processes", str(job.active_processes)))
+    if job.nested > 1:
+        cells.append(("nested", str(job.nested)))
+    cells.insert(0, ("", "yes" if cells else "yes, limits not visible"))
+    return cells
 
 
 def cgroup_cells(cg: Cgroup) -> list[tuple[str, str]]:
@@ -258,6 +305,16 @@ def activity_rows(p: Process) -> list[tuple[str, list[tuple[str, str]]]]:
     ]
     if pressure:
         rows.append(("pressure", pressure))
+    pr = p.priority
+    if pr is not None:
+        cells = [("", pr.priority_class or "?")]
+        if pr.efficiency_mode:
+            cells.append(("", "EFFICIENCY MODE"))
+        if pr.memory_priority >= 0:
+            cells.append(("memory", str(pr.memory_priority)))
+        if pr.io_priority:
+            cells.append(("io", pr.io_priority))
+        rows.append(("priority", cells))
     return rows
 
 
@@ -364,6 +421,12 @@ def ipc_summary(ipc: IPC) -> list[str]:
         lines[-1] += f"   (first {len(ipc.files)} listed)"
     elif ipc.partial:
         lines[-1] += "   (files and sockets listed)"
+    if ipc.handle_types:
+        top = list(ipc.handle_types.items())[:8]
+        text = "  ".join(f"{name} {n}" for name, n in top)
+        if len(ipc.handle_types) > len(top):
+            text += f"  +{len(ipc.handle_types) - len(top)} types"
+        lines.append(f"handles  {text}")
     shm = [m for m in ipc.mappings if m.kind == "shm"]
     if shm or ipc.semaphores:
         parts = [f"{m.path}{' (deleted)' if m.deleted else ''} {human_bytes(m.size)}" for m in shm]

@@ -47,7 +47,7 @@ def test_threads_have_names_status_and_stacks(snapshot, monitor):
 
     # The sleeping thread wakes every 0.2s and can be caught in state R at the
     # sampling instant, so give the flag a few chances to read as off-CPU.
-    # Only Linux reports per-thread scheduler state, elsewhere it is unknown.
+    # Linux and Windows report per-thread scheduler state, elsewhere it is unknown.
     idle_statuses = [idle.status]
     for _ in range(5):
         if any(not (s & ThreadStatus.ON_CPU) for s in idle_statuses):
@@ -56,8 +56,19 @@ def test_threads_have_names_status_and_stacks(snapshot, monitor):
         again = {t.tid: t for t in monitor.snapshot(tasks=False, gc=False).threads}
         idle_statuses.append(again[idle.tid].status)
     assert any(not (s & ThreadStatus.ON_CPU) for s in idle_statuses), idle_statuses
-    if sys.platform.startswith("linux"):
+    if sys.platform.startswith("linux") or sys.platform == "win32":
         assert not any(s & ThreadStatus.UNKNOWN for s in idle_statuses), idle_statuses
+    if sys.platform == "win32":
+        # The sleeping thread waits in the kernel, which says why, and counts
+        # its context switches.
+        assert idle.timeslices > 0
+        waits = [idle.syscall]
+        for _ in range(5):
+            if any(waits):
+                break
+            time.sleep(0.05)
+            waits.append(monitor.snapshot(tasks=False, gc=False).thread(idle.tid).syscall)
+        assert any(waits), waits
 
     # A thread sleeping inside time.sleep sits under a <native> marker frame.
     assert any(f.synthetic and f.funcname == "<native>" for f in idle.frames)

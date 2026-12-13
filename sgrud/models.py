@@ -83,8 +83,9 @@ class Thread:
     cpu_percent: float | None
     #: Leaf frame first.
     frames: tuple[Frame, ...] = ()
-    #: The system call the thread is blocked in, ``None`` when it is
-    #: running, not in one, or the platform does not say (Linux only).
+    #: The system call the thread is blocked in (Linux) or why the kernel
+    #: has it waiting (Windows), ``None`` when it is running, not in one,
+    #: or the platform does not say.
     syscall: Syscall | None = None
     #: Seconds the thread has spent runnable but waiting for a CPU, from
     #: ``/proc/<pid>/task/<tid>/schedstat``. ``None`` where the kernel does
@@ -95,12 +96,17 @@ class Thread:
     #: snapshot or without :attr:`sched_wait`. Next to :attr:`cpu_percent`
     #: this tells a thread that is idle from one that is starved.
     sched_wait_percent: float | None = None
-    #: Times the scheduler put the thread on a CPU, from the same file,
-    #: -1 when unknown. Every one of them follows a context switch.
+    #: Times the scheduler put the thread on a CPU, -1 when unknown. Every
+    #: one of them follows a context switch. Linux reads it from the same
+    #: file; Windows counts the thread's context switches.
     timeslices: int = -1
     #: Timeslices per second since the previous snapshot, ``None`` for the
     #: first snapshot or without :attr:`timeslices`.
     timeslice_rate: float | None = None
+    #: What the waiting thread waits for and who holds it, as Windows'
+    #: Wait Chain Traversal follows it. ``None`` where the thread does not
+    #: wait on anything it can follow, or on other platforms.
+    wait_chain: WaitChain | None = None
 
     @property
     def is_main(self) -> bool:
@@ -110,6 +116,10 @@ class Thread:
 @dataclass(frozen=True, slots=True)
 class Syscall:
     """A system call a thread is blocked in, from ``/proc/<pid>/task/<tid>/syscall``.
+
+    On Windows ``name`` is the kernel's wait reason instead (``UserRequest``
+    for a wait on a handle, ``DelayExecution`` for ``Sleep``, ``WrQueue``
+    for an I/O completion port, ...), ``number`` its ``KWAIT_REASON``.
 
     Only the facts the kernel reports: the call and its arguments. ``fd``
     is the descriptor the call operates on for the calls that take one
@@ -132,6 +142,54 @@ class Syscall:
         if self.target:
             what += f" {self.target}"
         return f"{self.name}({what})"
+
+
+@dataclass(frozen=True, slots=True)
+class WaitNode:
+    """One step of a :class:`WaitChain`: an object waited on, or a thread that owns one."""
+
+    #: ``critical-section``, ``mutex``, ``alpc``, ``com``, ``send-message``,
+    #: ``thread-wait``, ``process-wait``, ``socket-io``, ``smb-io``,
+    #: ``com-activation``, ``unknown``, or ``thread`` for an owner.
+    kind: str
+    #: ``owned``, ``not-owned``, ``abandoned`` for an object; ``blocked``,
+    #: ``running``, ``pid-only`` for a thread; ``no-access``, ``error``,
+    #: ``unknown`` when Windows could not tell.
+    status: str
+    #: The object's name, "" for an unnamed one or a thread.
+    name: str = ""
+    #: The owning thread and its process, 0 for an object.
+    pid: int = 0
+    tid: int = 0
+
+    def describe(self) -> str:
+        if self.kind == "thread":
+            return f"thread {self.tid} of pid {self.pid} ({self.status})"
+        name = f" {self.name!r}" if self.name else ""
+        return f"{self.kind}{name} ({self.status})"
+
+
+@dataclass(frozen=True, slots=True)
+class WaitChain:
+    """What a thread waits for, from Windows' Wait Chain Traversal.
+
+    ``nodes`` alternate between an object and the thread that owns it,
+    starting with the object the thread itself waits on, and can lead
+    into other processes. ``cycle`` is Windows' verdict that the chain
+    loops back on itself: a deadlock.
+    """
+
+    nodes: tuple[WaitNode, ...]
+    cycle: bool = False
+
+    def describe(self) -> str:
+        text = " -> ".join(n.describe() for n in self.nodes)
+        return text + (" -> (cycle)" if self.cycle else "")
+
+    @property
+    def owners(self) -> tuple[WaitNode, ...]:
+        """The thread nodes: who holds what the thread waits for, and so on."""
+        return tuple(n for n in self.nodes if n.kind == "thread")
 
 
 @dataclass(frozen=True, slots=True)
@@ -358,6 +416,87 @@ class Cgroup:
 
 
 @dataclass(frozen=True, slots=True)
+class Job:
+    """The job object the process runs in, Windows' counterpart of a cgroup.
+
+    Windows puts processes in jobs to limit and account for them as a
+    group: containers, CI runners, IDEs and terminals do. Memory limits
+    are on committed memory (private bytes), not on the working set. 0
+    where there is no such limit. ``in_job`` alone is set when Windows
+    says the process is in a job sgrud cannot open, see
+    :class:`sgrud.winapi.JobHandles`.
+    """
+
+    in_job: bool = False
+    #: The job's limit on the committed memory of all its processes, its
+    #: current and peak usage.
+    memory_limit: int = 0
+    memory_usage: int = 0
+    peak_memory: int = 0
+    #: The limit on each process's own committed memory.
+    process_memory_limit: int = 0
+    #: A CPU rate cap in cores, 0.0 without one, or a relative weight
+    #: (1 to 9) when the job is scheduled by weight instead.
+    cpu_rate: float = 0.0
+    cpu_weight: int = 0
+    #: Whether the cap is hard (threads wait when it is used up) rather
+    #: than applied only under contention.
+    cpu_hard_cap: bool = False
+    #: Processes in the job now, and the limit on them.
+    active_processes: int = 0
+    process_limit: int = 0
+    #: How many jobs the process was found in; the figures are those of
+    #: the one with the tightest memory limit.
+    nested: int = 0
+
+    @property
+    def memory_percent(self) -> float | None:
+        if self.memory_limit <= 0:
+            return None
+        return 100.0 * self.memory_usage / self.memory_limit
+
+
+@dataclass(frozen=True, slots=True)
+class Commit:
+    """The system's commit charge (Windows).
+
+    Windows backs every committed page with RAM or the page file, so it
+    refuses allocations once the charge reaches the limit, whatever the
+    free physical memory, which is how memory runs out there.
+    """
+
+    total: int
+    limit: int
+    physical: int = 0
+
+    @property
+    def percent(self) -> float | None:
+        return 100.0 * self.total / self.limit if self.limit > 0 else None
+
+
+@dataclass(frozen=True, slots=True)
+class Priority:
+    """How the scheduler treats the process (Windows)."""
+
+    #: ``idle``, ``below-normal``, ``normal``, ``above-normal``, ``high``
+    #: or ``realtime``, "" when unknown.
+    priority_class: str = ""
+    #: The process has asked for, or been put in, efficiency mode
+    #: (EcoQoS): Windows runs it on efficient cores at a low clock. The
+    #: throttling Windows applies on its own to background processes is
+    #: not visible from outside.
+    efficiency_mode: bool = False
+    #: Whether the process (or Task Manager) took control of its power
+    #: throttling rather than leaving it to Windows.
+    throttling_controlled: bool = False
+    #: Memory priority 1 (lowest) to 5 (normal), -1 when unknown. Pages of
+    #: low priority processes leave the working set first.
+    memory_priority: int = -1
+    #: ``very-low``, ``low``, ``normal``, ``high``, "" when unknown.
+    io_priority: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class IOCounters:
     """The process's I/O since it started, from psutil's ``io_counters()``.
 
@@ -425,6 +564,14 @@ class Process:
     #: Switches per second since the previous snapshot, ``None`` for the
     #: first. On Linux summed over the threads seen in both snapshots.
     ctx_switch_rate: float | None = None
+    #: The job object it runs in (Windows), ``None`` outside a job or on
+    #: other platforms.
+    job: Job | None = None
+    #: The system's commit charge (Windows), ``None`` elsewhere.
+    commit: Commit | None = None
+    #: Priority class, efficiency mode, memory and I/O priority (Windows),
+    #: ``None`` elsewhere.
+    priority: Priority | None = None
     #: Seconds the threads seen in this snapshot spent runnable but waiting
     #: for a CPU, summed over them (Linux, see :attr:`Thread.sched_wait`).
     #: ``None`` where unknown.
@@ -545,6 +692,10 @@ class IPC:
     #: True where :attr:`files` can only ever hold regular files and
     #: sockets (macOS and Windows), so :attr:`num_fds` does not bound it.
     partial: bool = False
+    #: Handles by object type (``File``, ``Event``, ``Section``, ...),
+    #: most numerous first (Windows). Refreshed less often than the rest,
+    #: see :data:`sgrud.osproc.HANDLE_TABLE_INTERVAL`.
+    handle_types: dict[str, int] = field(default_factory=dict)
 
     @property
     def truncated(self) -> bool:

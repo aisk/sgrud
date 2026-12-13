@@ -98,7 +98,7 @@ def test_conditions_parse():
 @pytest.mark.parametrize(
     ("text", "message"),
     [
-        ("rsz > 2G", "valid metrics: children, cpu"),
+        ("rsz > 2G", "valid metrics: children, commit_percent, cpu"),
         ("rss >> 2G", "cannot parse"),
         ("rss > 2X", "invalid size"),
         ("threads > 5%", "unexpected unit"),

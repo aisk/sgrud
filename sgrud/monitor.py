@@ -23,10 +23,12 @@ from .models import (
     GCGeneration,
     Process,
     Snapshot,
+    Syscall,
     Task,
     Thread,
     ThreadStatus,
 )
+from .osproc import RUNNABLE_STATES, wait_reason_name
 from .remote import (
     GCRecord,
     GenerationKey,
@@ -513,6 +515,7 @@ class Monitor:
             for inspector in self._inspectors.values():
                 inspector.close()
             self._inspectors.clear()
+            self._stats.close()
         child = self._child
         if child is not None and kill_child and child.poll() is None:
             child.terminate()
@@ -739,21 +742,32 @@ class Monitor:
                 # In wall mode the unwinder does not check CPU state and
                 # flags it UNKNOWN. The OS already told us, so fill it in.
                 status &= ~ThreadStatus.UNKNOWN
-                if tstat.state == "running":
+                if tstat.state in RUNNABLE_STATES:
                     status |= ThreadStatus.ON_CPU
             cpu_percent = None
             wait_percent = timeslice_rate = None
+            syscall = None
             if tstat is not None:
                 cpu_percent, self._thread_cpu[tid] = _cpu_percent(
                     self._thread_cpu.get(tid), now, tstat.utime + tstat.stime
                 )
-                if tstat.sched_wait is not None:
-                    sched = _RateSample(now, (tstat.sched_wait, float(tstat.timeslices)))
+                if tstat.sched_wait is not None or tstat.timeslices >= 0:
+                    wait = tstat.sched_wait if tstat.sched_wait is not None else 0.0
+                    sched = _RateSample(now, (wait, float(max(tstat.timeslices, 0))))
                     wait_rate, timeslice_rate = _rates(
                         self._thread_sched.get(tid), now, sched.values
                     )
-                    wait_percent = None if wait_rate is None else 100.0 * wait_rate
+                    if tstat.sched_wait is not None and wait_rate is not None:
+                        wait_percent = 100.0 * wait_rate
+                    if tstat.timeslices < 0:
+                        timeslice_rate = None
                     self._thread_sched[tid] = sched
+                if tstat.wait_reason >= 0:
+                    syscall = Syscall(
+                        name=wait_reason_name(tstat.wait_reason), number=tstat.wait_reason
+                    )
+                else:
+                    syscall = decode_syscall(tstat.syscall, files_by_fd)
             threads.append(
                 Thread(
                     tid=tid,
@@ -765,11 +779,12 @@ class Monitor:
                     system_time=tstat.stime if tstat else 0.0,
                     cpu_percent=cpu_percent,
                     frames=frames,
-                    syscall=decode_syscall(tstat.syscall, files_by_fd) if tstat else None,
+                    syscall=syscall,
                     sched_wait=tstat.sched_wait if tstat else None,
                     sched_wait_percent=wait_percent,
                     timeslices=tstat.timeslices if tstat else -1,
                     timeslice_rate=timeslice_rate,
+                    wait_chain=tstat.wait_chain if tstat else None,
                 )
             )
         for gone in set(self._thread_cpu) - set(tids):
@@ -801,6 +816,9 @@ class Monitor:
             ctx_switch_rate=switch_rate,
             sched_wait=_sum_known(t.sched_wait for t in threads),
             sched_wait_percent=_sum_known(t.sched_wait_percent for t in threads),
+            job=stat.job,
+            commit=stat.commit,
+            priority=stat.priority,
         )
 
         task_list: tuple[Task, ...] = ()

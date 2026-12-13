@@ -81,6 +81,13 @@ FDS_CRITICAL = 95.0
 #: Pids (threads included) in use in percent of the cgroup's ``pids.max``.
 PIDS_WARNING = 80.0
 PIDS_CRITICAL = 95.0
+#: The system's commit charge in percent of its limit (Windows).
+COMMIT_WARNING = 90.0
+COMMIT_CRITICAL = 97.0
+#: Descriptor or handle growth worth reporting: at least this many
+#: snapshots, each at or above the one before, adding at least this many.
+HANDLE_GROWTH_SNAPSHOTS = 5
+HANDLE_GROWTH_COUNT = 200
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,12 +112,12 @@ CODES: dict[str, str] = {
     "gc-time": "a large share of time in garbage collection",
     "gc-uncollectable": "objects the collector found but could not free",
     "gc-oldest-rate": "frequent collections of the oldest generation",
-    "memory-limit": "cgroup memory near its limit",
+    "memory-limit": "cgroup or job memory near its limit",
     "oom-kills": "the OOM killer acted in the cgroup",
     "swap": "part of the process swapped out",
     "major-faults": "pages read back from disk",
     "rss-growth": "RSS rising in every snapshot",
-    "cpu-throttled": "the cgroup's CPU quota throttled it",
+    "cpu-throttled": "the cgroup's CPU quota or the job's CPU rate cap throttled it",
     "cpu-wait": "threads runnable but waiting for a CPU",
     "cpu-pressure": "CPU pressure stall in the cgroup",
     "memory-pressure": "memory pressure stall in the cgroup",
@@ -118,6 +125,10 @@ CODES: dict[str, str] = {
     "fds-limit": "descriptors near the limit",
     "file-lock-wait": "waiting for a file lock another process holds",
     "pids-limit": "threads and processes near the cgroup's pids.max",
+    "wait-deadlock": "Windows found threads waiting on each other in a cycle",
+    "commit-limit": "the system's commit charge near its limit (Windows)",
+    "efficiency-mode": "the process runs in efficiency mode or at idle priority (Windows)",
+    "handle-growth": "descriptors or handles rising in every snapshot",
     "process-state": "the process is a zombie or stopped",
     "not-checked": "what could not be checked, and why",
 }
@@ -404,13 +415,23 @@ IDLE_SYSCALLS: frozenset[str] = frozenset(
 )
 
 
+#: Windows wait reasons of a thread that sleeps, waits for work on an I/O
+#: completion port or the thread pool, or for a window message.
+IDLE_WAIT_REASONS: frozenset[str] = frozenset(
+    {"DelayExecution", "WrDelayExecution", "WrQueue", "WrLpcReceive", "WrUserRequest"}
+)
+
+#: Wait chain objects that have an owner, so a wait on one is a wait on a lock.
+LOCK_OBJECTS: frozenset[str] = frozenset({"critical-section", "mutex"})
+
+
 def _idle_wait(t: Thread) -> bool:
     leaf = _leaf(t.frames)
     if leaf is None:
         return True  # no Python code running at all
     if any(_in(f, m) and _method(f) == name for f in t.frames[:3] for m, name in IDLE_WAITS):
         return True
-    return t.syscall is not None and t.syscall.name in IDLE_SYSCALLS
+    return t.syscall is not None and t.syscall.name in IDLE_SYSCALLS | IDLE_WAIT_REASONS
 
 
 def _in_lock(t: Thread) -> bool:
@@ -418,6 +439,9 @@ def _in_lock(t: Thread) -> bool:
     leaf = _leaf(t.frames)
     if leaf is not None and _in(leaf, "threading.py") and _method(leaf) in LOCK_ACQUIRES:
         return True
+    if t.wait_chain is not None and t.wait_chain.nodes:
+        if t.wait_chain.nodes[0].kind in LOCK_OBJECTS:
+            return True
     return t.syscall is not None and t.syscall.name == "futex"
 
 
@@ -442,6 +466,8 @@ def _stuck_threads(snaps: Sequence[Snapshot]) -> list[_Stuck]:
             continue
         if _loop_state(t.frames)[0] == "callback":
             continue  # the event loop rule reports it, with more to say
+        if t.wait_chain is not None and t.wait_chain.cycle:
+            continue  # the wait-deadlock rule reports it, with certainty
 
         run = [t]
         first = last
@@ -481,7 +507,41 @@ def _stuck_text(x: _Stuck) -> str:
     text = f"{_label(x.thread)} at {_where(leaf) if leaf else '?'}"
     if x.thread.syscall is not None:
         text += f" in {x.thread.syscall.describe()}"
+    if x.thread.wait_chain is not None:
+        text += f", waiting for {x.thread.wait_chain.describe()}"
     return text
+
+
+def _wait_deadlock(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
+    """Threads whose wait chain Windows found to be a cycle, in the latest snapshot."""
+    cycles = [
+        (t, t.wait_chain)
+        for t in snaps[-1].threads
+        if t.wait_chain is not None and t.wait_chain.cycle
+    ]
+    if not cycles:
+        return []
+    pid = snaps[-1].process.pid
+    others = sorted({n.pid for _, c in cycles for n in c.owners if n.pid and n.pid != pid})
+    parts = []
+    for t, chain in cycles:
+        leaf = _leaf(t.frames)
+        parts.append(f"{_label(t)} at {_where(leaf) if leaf else '?'} waits for {chain.describe()}")
+    many = "s" if len(cycles) != 1 else ""
+    detail = (
+        f"Wait Chain Traversal found {len(cycles)} thread{many} whose wait leads back to "
+        f"itself: {'; '.join(parts)}. None of them can go on until one of the waits is broken."
+    )
+    if others:
+        detail += f" The cycle runs through pid {', '.join(map(str, others))}."
+    return [
+        Finding(
+            "critical",
+            "wait-deadlock",
+            f"deadlock: {len(cycles)} thread{many} in a wait cycle",
+            detail,
+        )
+    ]
 
 
 def _threads_stuck(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Finding]:
@@ -681,6 +741,50 @@ def _memory_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[
                 "then the OOM killer picks a process.",
             )
         )
+    job = last.job
+    if job is not None:
+        pct = job.memory_percent
+        if pct is not None and pct >= MEMORY_LIMIT_WARNING:
+            out.append(
+                Finding(
+                    "critical" if pct >= MEMORY_LIMIT_CRITICAL else "warning",
+                    "memory-limit",
+                    f"job memory at {pct:.0f}% of its limit",
+                    f"The job object the process runs in has {human_bytes(job.memory_usage)} "
+                    f"committed of its {human_bytes(job.memory_limit)} limit; this process has "
+                    f"{human_bytes(last.memory.data)} private bytes. At the limit allocations "
+                    "in the job fail with MemoryError.",
+                )
+            )
+        if job.process_memory_limit and last.memory.data:
+            pct = 100.0 * last.memory.data / job.process_memory_limit
+            if pct >= MEMORY_LIMIT_WARNING:
+                out.append(
+                    Finding(
+                        "critical" if pct >= MEMORY_LIMIT_CRITICAL else "warning",
+                        "memory-limit",
+                        f"process memory at {pct:.0f}% of its job's per-process limit",
+                        f"The process has {human_bytes(last.memory.data)} private bytes "
+                        f"committed against a per-process limit of "
+                        f"{human_bytes(job.process_memory_limit)} set by its job object. At "
+                        "the limit its allocations fail with MemoryError.",
+                    )
+                )
+    commit = last.commit
+    if commit is not None:
+        pct = commit.percent
+        if pct is not None and pct >= COMMIT_WARNING:
+            out.append(
+                Finding(
+                    "critical" if pct >= COMMIT_CRITICAL else "warning",
+                    "commit-limit",
+                    f"system commit charge at {pct:.0f}% of its limit",
+                    f"Windows has {human_bytes(commit.total)} committed of a "
+                    f"{human_bytes(commit.limit)} limit (RAM plus page files); this process "
+                    f"has {human_bytes(last.memory.data)} private bytes. At the limit every "
+                    "process's allocations fail, whatever the free physical memory.",
+                )
+            )
     if cg.oom_kills > 0:
         before = snaps[0].process.cgroup.oom_kills
         grew = cg.oom_kills - before if before >= 0 else 0
@@ -762,6 +866,44 @@ def _cpu_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Fin
                 "Threads wait out the rest of each period once the quota is used up.",
             )
         )
+    rate_waits = [
+        t for s in snaps for t in s.threads if t.syscall and t.syscall.name == "WrCpuRateControl"
+    ]
+    if rate_waits:
+        job = last.job
+        seen = len({t.tid for t in rate_waits})
+        out.append(
+            Finding(
+                "warning",
+                "cpu-throttled",
+                "job CPU rate cap throttled it",
+                f"{seen} thread{'s' if seen != 1 else ''} were caught waiting for the job's CPU "
+                f"rate control (WrCpuRateControl) in {len(rate_waits)} thread snapshots"
+                + (f", under a cap of {job.cpu_rate:.2g} cores" if job and job.cpu_rate else "")
+                + ". Threads wait out the rest of each interval once the job used its share.",
+            )
+        )
+    pr = last.priority
+    if pr is not None and (pr.efficiency_mode or pr.priority_class == "idle"):
+        busy = _mean(s.process.cpu_percent for s in snaps)
+        what = "efficiency mode (EcoQoS)" if pr.efficiency_mode else "idle priority class"
+        out.append(
+            Finding(
+                "warning" if busy is not None and busy >= BUSY_CPU_PERCENT else "info",
+                "efficiency-mode",
+                f"process runs in {what}",
+                f"The process is in {what}"
+                + (
+                    ", at idle priority"
+                    if pr.efficiency_mode and pr.priority_class == "idle"
+                    else ""
+                )
+                + (f" while using {busy:.0f}% CPU" if busy is not None else "")
+                + ". Windows runs such a process on efficient cores at a low clock and after "
+                "everything else, so it can run several times slower. Task Manager's "
+                "efficiency mode, a launcher or the program itself may have set it.",
+            )
+        )
     wait = _mean(s.process.sched_wait_percent for s in snaps)
     if wait is not None and wait >= SCHED_WAIT_PERCENT:
         worst = max(
@@ -825,6 +967,35 @@ def _resource_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> lis
                     + ". Past the limit open(), socket() and accept() fail with EMFILE.",
                 )
             )
+    counts = [s.ipc.num_fds for s in snaps if s.ipc is not None]
+    if (
+        len(counts) >= HANDLE_GROWTH_SNAPSHOTS
+        and all(b >= a for a, b in zip(counts, counts[1:], strict=False))
+        and counts[-1] - counts[0] >= HANDLE_GROWTH_COUNT
+    ):
+        with_types = [s.ipc.handle_types for s in snaps if s.ipc is not None and s.ipc.handle_types]
+        what = "handles" if with_types else "descriptors"
+        detail = (
+            f"The process's {what} rose in every one of {len(counts)} snapshots over "
+            f"{human_duration(_span(snaps))}, from {counts[0]:,} to {counts[-1]:,}."
+        )
+        if len(with_types) >= 2:
+            first, latest = with_types[0], with_types[-1]
+            grown = sorted(
+                ((n - first.get(name, 0), name) for name, n in latest.items()), reverse=True
+            )
+            grown = [(d, name) for d, name in grown if d > 0][:3]
+            if grown:
+                detail += " Most growth: " + ", ".join(f"{name} +{d:,}" for d, name in grown) + "."
+        detail += " A steady climb is usually a leak: objects opened and never closed."
+        out.append(
+            Finding(
+                "info",
+                "handle-growth",
+                f"{what} grew by {counts[-1] - counts[0]:,}",
+                detail,
+            )
+        )
     if ipc is not None:
         for lock in ipc.locks:
             if not lock.waiting:
@@ -928,6 +1099,7 @@ type Rule = Callable[[Sequence[Snapshot], "Hotspots | None"], list[Finding]]
 
 #: The rules :func:`diagnose` runs, in the order findings of one severity come out.
 RULES: tuple[Rule, ...] = (
+    _wait_deadlock,
     _resource_rules,
     _event_loop_blocked,
     _threads_stuck,

@@ -86,6 +86,14 @@ def _io(attr: str) -> Callable[[Snapshot], float | None]:
     return read
 
 
+def _memory_percent(s: Snapshot) -> float | None:
+    """The cgroup's memory in percent of its limit, else the job object's."""
+    pct = s.process.cgroup.memory_percent
+    if pct is None and s.process.job is not None:
+        pct = s.process.job.memory_percent
+    return pct
+
+
 def _nonzero(value: int) -> float | None:
     """A memory figure, None where the platform reports 0 for "not available"."""
     return float(value) if value else None
@@ -143,8 +151,14 @@ METRICS: dict[str, Metric] = {
         Metric(
             "memory_percent",
             "percent",
-            "cgroup memory in percent of its limit (Linux)",
-            lambda s: s.process.cgroup.memory_percent,
+            "cgroup (Linux) or job (Windows) memory in percent of its limit",
+            _memory_percent,
+        ),
+        Metric(
+            "commit_percent",
+            "percent",
+            "system commit charge in percent of its limit (Windows)",
+            lambda s: None if s.process.commit is None else s.process.commit.percent,
         ),
         Metric(
             "throttled",

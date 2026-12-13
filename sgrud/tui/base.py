@@ -138,6 +138,8 @@ def _syscall_note(t: Thread, snap: Snapshot) -> str:
     if sc is None:
         return ""
     note = f"in {sc.describe()}"
+    if t.wait_chain is not None:
+        note += f", waits for {t.wait_chain.describe()}"
     if snap.ipc is None or sc.fd < 0:
         return note
     f = snap.ipc.file(sc.fd)
