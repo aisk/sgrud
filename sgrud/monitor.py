@@ -722,6 +722,10 @@ class Monitor:
             except Exception as e:
                 errors["ipc"] = f"{type(e).__name__}: {e}"
         files_by_fd = {f.fd: f for f in ipc_info.files} if ipc_info is not None else None
+        if osproc.MACOS and remote and os_threads and not remote.keys() & os_threads.keys():
+            # The Mach thread ids are expected to be the interpreter's; if
+            # they are not, the interpreter's list is the one with stacks.
+            os_threads = {}
 
         # Where the OS cannot name threads by the same id as the interpreter
         # (macOS) the interpreter's own thread list is all there is. Main

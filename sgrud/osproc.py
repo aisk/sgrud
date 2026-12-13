@@ -21,8 +21,10 @@ what psutil exposes, so it is platform specific:
   with Wait Chain Traversal. The job object, the system's commit charge,
   the priority and the handle table come from :mod:`sgrud.winapi`.
 - macOS: psutil numbers threads by index rather than by the id that
-  ``_remote_debugging`` reports, so there are no per-thread figures at all
-  and the thread list comes from the interpreter instead.
+  ``_remote_debugging`` reports, so the threads are read through the
+  target's Mach task port instead, see :mod:`sgrud.macproc`. That needs
+  root, like reading the target's memory does; without it there are no
+  per-thread figures and the thread list comes from the interpreter.
 
 All functions raise :class:`ProcessLookupError` when the process has gone
 away so callers can translate that into :class:`sgrud.errors.ProcessExited`.
@@ -59,7 +61,8 @@ MACOS = sys.platform == "darwin"
 WINDOWS = sys.platform == "win32"
 
 #: Whether :meth:`ProcessStats.threads` returns anything on this platform.
-HAS_THREAD_STATS = not MACOS
+#: On macOS that takes root, which reading the target's memory needs anyway.
+HAS_THREAD_STATS = not MACOS or (hasattr(os, "geteuid") and os.geteuid() == 0)
 
 _CLK_TCK = os.sysconf("SC_CLK_TCK") if LINUX else 100
 
@@ -482,8 +485,10 @@ class ProcessStats:
         """
         if LINUX:
             return _linux_threads(self.pid, syscalls)
-        if not HAS_THREAD_STATS:
-            return {}
+        if MACOS:
+            from .macproc import mach_threads
+
+            return mach_threads(self.pid) if HAS_THREAD_STATS else {}
         if self._windows is not None:
             threads = self._windows.threads(self.pid, chains=syscalls)
             if threads is not None:
