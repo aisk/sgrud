@@ -16,6 +16,7 @@ sgrud probe PID               run a script inside the target for gc thresholds a
 sgrud diagnose PID            watch for 5 s and report what stands out
 sgrud watch PID --when EXPR   capture evidence whenever a condition holds
 sgrud replay FILE             replay recorded snapshots in the terminal interface
+sgrud diff A [B]              compare two recorded snapshots
 """
 
 from __future__ import annotations
@@ -71,6 +72,7 @@ COMMANDS = (
     "diagnose",
     "watch",
     "replay",
+    "diff",
 )
 
 
@@ -102,7 +104,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {_version()}")
     sub = parser.add_subparsers(
-        dest="command", metavar="{ps,dump,profile,probe,diagnose,watch,replay}"
+        dest="command", metavar="{ps,dump,profile,probe,diagnose,watch,replay,diff}"
     )
 
     # The default command. No help text keeps it out of the listing, since
@@ -343,6 +345,19 @@ def build_parser() -> argparse.ArgumentParser:
     replay.add_argument(
         "--speed", type=_positive, default=1.0, help="playback speed, 2 for twice as fast"
     )
+
+    diff = sub.add_parser(
+        "diff",
+        help="compare two recorded snapshots",
+        description="Show what changed between two snapshots: memory, threads that came and "
+        "went, asyncio tasks by coroutine, GC, handles or descriptors by kind, children. "
+        "With one recording the first and last snapshots are compared, with two the last "
+        "snapshot of each. Recordings are what `sgrud dump --json` writes, a snapshot saved "
+        "with `d` in the interface, or a `sgrud watch` capture's snapshot.json.",
+    )
+    diff.add_argument("before", metavar="A", help="a recording")
+    diff.add_argument("after", metavar="B", nargs="?", help="a second recording")
+    diff.add_argument("--json", action="store_true", help="emit the changes as JSON")
     return parser
 
 
@@ -879,6 +894,37 @@ def _replay(args: argparse.Namespace) -> int:
     return run_replay(args.file, speed=args.speed)
 
 
+def _diff(args: argparse.Namespace) -> int:
+    from .diff import diff_snapshots, format_diff
+    from .recording import load_recording
+
+    first = load_recording(args.before)
+    if args.after is None:
+        if len(first.snapshots) < 2:
+            print(
+                f"sgrud: {args.before} holds one snapshot, give a second recording to compare",
+                file=sys.stderr,
+            )
+            return 1
+        before, after = first.snapshots[0], first.snapshots[-1]
+    else:
+        before, after = first.snapshots[-1], load_recording(args.after).snapshots[-1]
+    changes = diff_snapshots(before, after)
+    if args.json:
+        print(
+            _json(
+                {
+                    "before": {"pid": before.process.pid, "timestamp": before.timestamp},
+                    "after": {"pid": after.process.pid, "timestamp": after.timestamp},
+                    "changes": [dataclasses.asdict(c) for c in changes],
+                }
+            )
+        )
+    else:
+        print(format_diff(before, after, changes))
+    return 0
+
+
 def _top(args: argparse.Namespace) -> int:
     from .export import check_output
     from .tui import run_tui
@@ -940,6 +986,7 @@ HANDLERS = {
     "diagnose": _diagnose,
     "watch": _watch,
     "replay": _replay,
+    "diff": _diff,
 }
 
 

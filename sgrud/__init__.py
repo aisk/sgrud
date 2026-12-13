@@ -12,6 +12,7 @@ Quick start::
 """
 
 from .diagnose import Finding
+from .diff import Change, diff_snapshots
 from .discover import PythonProcess, find_pythons
 from .errors import AttachError, NotSupported, ProcessExited, SgrudError
 from .export import Recorder
@@ -56,6 +57,7 @@ __all__ = [
     "AttachError",
     "Awaiter",
     "Cgroup",
+    "Change",
     "ChildProcess",
     "Commit",
     "Condition",
@@ -95,6 +97,7 @@ __all__ = [
     "TypeGrowth",
     "WaitChain",
     "WaitNode",
+    "diff_snapshots",
     "diff_types",
     "find_pythons",
     "load_recording",
