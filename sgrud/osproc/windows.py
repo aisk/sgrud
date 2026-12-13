@@ -41,6 +41,13 @@ WAIT_CHAIN_DUTY = 0.1
 _CHAIN_WAIT_REASONS = frozenset({0, 6, 7, 13, 17, 21, 27, 28, 29, 34, 35, 37})
 
 
+def wait_reason_name(reason: int) -> str:
+    """The name of a Windows ``KWAIT_REASON``, ``wait N`` for one sgrud does not know."""
+    from ..winapi import WAIT_REASONS
+
+    return WAIT_REASONS.get(reason, f"wait {reason}")
+
+
 class WaitChains:
     """Traverses wait chains in a background thread, so snapshots never wait for one.
 
@@ -193,7 +200,7 @@ class WindowsBackend(PsutilBackend):
                 utime=t.user_time,
                 stime=t.kernel_time,
                 timeslices=t.context_switches,
-                wait_reason=t.wait_reason,
+                wait_reason=wait_reason_name(t.wait_reason) if t.wait_reason >= 0 else "",
                 wait_chain=chain,
             )
         if self._chains is not None:

@@ -10,7 +10,7 @@ import subprocess
 import threading
 import time
 from collections import deque
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Hashable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from typing import IO, TYPE_CHECKING, Any, Literal, cast
 
@@ -23,12 +23,11 @@ from .models import (
     GCGeneration,
     Process,
     Snapshot,
-    Syscall,
     Task,
     Thread,
     ThreadStatus,
 )
-from .osproc import RUNNABLE_STATES, wait_reason_name
+from .osproc import RUNNABLE_STATES
 from .remote import (
     GCRecord,
     GenerationKey,
@@ -136,15 +135,6 @@ def _rates(
     return tuple(max(0.0, (v - p) / elapsed) for v, p in zip(values, prev.values, strict=True))
 
 
-def _cpu_percent(
-    prev: _RateSample | None, now: float, cpu_seconds: float
-) -> tuple[float | None, _RateSample]:
-    """CPU use since ``prev`` in percent of one core, and the sample to keep for next time."""
-    sample = _RateSample(now, (cpu_seconds,))
-    (rate,) = _rates(prev, now, sample.values)
-    return (None if rate is None else rate * 100.0), sample
-
-
 def _sum_known(values: Iterable[float | None]) -> float | None:
     """The sum of the values that are not ``None``, ``None`` when all are."""
     known = [v for v in values if v is not None]
@@ -162,6 +152,51 @@ def _share(prev: _RateSample | None, values: tuple[float, ...]) -> float | None:
     if total <= 0:
         return None
     return max(0.0, min(100.0, 100.0 * (values[1] - prev.values[1]) / total))
+
+
+class _Rates:
+    """The previous reading of each cumulative counter, for per-second rates.
+
+    Keys are strings for the process's counters and ``(kind, id)`` pairs
+    for per-thread and per-child ones, which :meth:`prune` drops once the
+    thread or child is gone.
+    """
+
+    def __init__(self) -> None:
+        self._prev: dict[Hashable, _RateSample] = {}
+
+    def rates(self, key: Hashable, now: float, *values: float) -> tuple[float | None, ...]:
+        """Per-second change of each value since the last call with ``key``."""
+        sample = _RateSample(now, values)
+        prev, self._prev[key] = self._prev.get(key), sample
+        return _rates(prev, now, sample.values)
+
+    def cpu_percent(self, key: Hashable, now: float, cpu_seconds: float) -> float | None:
+        """CPU use since the last call with ``key``, in percent of one core."""
+        (rate,) = self.rates(key, now, cpu_seconds)
+        return None if rate is None else rate * 100.0
+
+    def share(self, key: Hashable, now: float, total: float, part: float) -> float | None:
+        """Percent ``part`` grew relative to ``total`` since the last call, see :func:`_share`."""
+        prev, self._prev[key] = self._prev.get(key), _RateSample(now, (total, part))
+        return _share(prev, (total, part))
+
+    def ids(self, kind: str) -> set[int]:
+        """The ids of the ``(kind, id)`` readings kept."""
+        return {k[1] for k in self._prev if isinstance(k, tuple) and k[0] == kind}
+
+    def forget(self, key: Hashable) -> None:
+        self._prev.pop(key, None)
+
+    def prune(self, kind: str, alive: Iterable[int]) -> None:
+        """Drop the ``(kind, id)`` readings whose id is not in ``alive``."""
+        keep = set(alive)
+        for key in [k for k in self._prev if isinstance(k, tuple) and k[0] == kind]:
+            if key[1] not in keep:
+                del self._prev[key]
+
+    def reset(self) -> None:
+        self._prev.clear()
 
 
 class _GCTracker:
@@ -278,20 +313,12 @@ class Monitor:
         self._inspector_opts = dict(
             native=native_frames, gc_markers=gc_markers, cache_frames=cache_frames, opcodes=opcodes
         )
-        self._proc_cpu: _RateSample | None = None
-        self._thread_cpu: dict[int, _RateSample] = {}
-        self._child_cpu: dict[int, _RateSample] = {}
+        self._rates = _Rates()
         # Whether a child is a CPython process, with the name it had then. A
         # fresh interpreter says no until it has mapped its runtime, so only
         # a yes is kept, and only until an exec changes the name: a forked
         # child still carries the parent's runtime before it execs.
         self._child_python: dict[int, tuple[str, bool]] = {}
-        self._faults: _RateSample | None = None
-        self._throttle: _RateSample | None = None
-        self._io: _RateSample | None = None
-        self._switches: _RateSample | None = None
-        # (seconds waiting for a CPU, timeslices) per thread, see Thread.sched_wait.
-        self._thread_sched: dict[int, _RateSample] = {}
         self._gc = _GCTracker()
         try:
             self._stats = osproc.ProcessStats(pid)
@@ -622,14 +649,7 @@ class Monitor:
         That snapshot then has no rates, like the first one.
         """
         with self._lock:
-            self._proc_cpu = None
-            self._thread_cpu.clear()
-            self._child_cpu.clear()
-            self._faults = None
-            self._throttle = None
-            self._io = None
-            self._switches = None
-            self._thread_sched.clear()
+            self._rates.reset()
             self._gc.reset_rates()
 
     def _check_alive(self) -> None:
@@ -660,32 +680,6 @@ class Monitor:
         except ProcessLookupError as e:
             raise ProcessExited(self.pid) from e
 
-        faults = _RateSample(now, (float(stat.page_faults), float(stat.major_faults)))
-        fault_rate, major_fault_rate = _rates(self._faults, now, faults.values)
-        self._faults = faults
-        throttle = _RateSample(now, (float(stat.cgroup.periods), float(stat.cgroup.throttled)))
-        cgroup = replace(stat.cgroup, throttled_percent=_share(self._throttle, throttle.values))
-        self._throttle = throttle
-        proc_cpu, self._proc_cpu = _cpu_percent(self._proc_cpu, now, stat.utime + stat.stime)
-        io = stat.io
-        if io is None:
-            self._io = None
-        else:
-            counters = (io.read_bytes, io.write_bytes, io.read_count, io.write_count)
-            sample = _RateSample(now, tuple(float(v) for v in counters))
-            read_rate, write_rate, read_count_rate, write_count_rate = _rates(
-                self._io, now, sample.values
-            )
-            self._io = sample
-            io = replace(
-                io,
-                read_rate=read_rate,
-                write_rate=write_rate,
-                read_count_rate=read_count_rate,
-                write_count_rate=write_count_rate,
-            )
-
-        remote: dict[int, tuple[int, ThreadStatus, tuple]] = {}
         inspector: RemoteInspector | None = None
         if self.limited is not None:
             errors["attach"] = self.limited
@@ -694,110 +688,100 @@ class Monitor:
                 inspector = self._get_inspector()
             except AttachError as e:
                 errors["attach"] = str(e)
-        if stacks and inspector is not None:
+
+        def section[T](name: str, wanted: bool, read: Callable[[], T], default: T) -> T:
+            if not wanted:
+                return default
             try:
-                with self._lock:
-                    remote = inspector.sample().stacks()
+                return read()
             except ProcessExited:
                 raise
-            except Exception as e:
-                errors["stacks"] = f"{type(e).__name__}: {e}"
-
-        child_list: tuple[ChildProcess, ...] = ()
-        if children:
-            try:
-                child_list = self._children(now)
             except ProcessLookupError as e:
                 raise ProcessExited(self.pid) from e
             except Exception as e:
-                errors["children"] = f"{type(e).__name__}: {e}"
+                errors[name] = f"{type(e).__name__}: {e}"
+                return default
 
-        ipc_info: IPC | None = None
-        if ipc:
-            try:
-                related = [self._stats.parent_pid()] + [c.pid for c in child_list]
-                ipc_info = self._stats.ipc(pid for pid in related if pid > 1)
-            except ProcessLookupError as e:
-                raise ProcessExited(self.pid) from e
-            except Exception as e:
-                errors["ipc"] = f"{type(e).__name__}: {e}"
-        files_by_fd = {f.fd: f for f in ipc_info.files} if ipc_info is not None else None
+        def locked[T](read: Callable[[], T]) -> Callable[[], T]:
+            def run() -> T:
+                with self._lock:
+                    return read()
+
+            return run
+
+        remote: dict[int, tuple[int, ThreadStatus, tuple]] = {}
+        if inspector is not None:
+            remote = section("stacks", stacks, locked(lambda: inspector.sample().stacks()), {})
+        child_list = section("children", children, lambda: self._children(now), ())
+
+        def read_ipc() -> IPC:
+            related = [self._stats.parent_pid()] + [c.pid for c in child_list]
+            return self._stats.ipc(pid for pid in related if pid > 1)
+
+        ipc_info: IPC | None = section("ipc", ipc, read_ipc, None)
         if osproc.MACOS and remote and os_threads and not remote.keys() & os_threads.keys():
             # The Mach thread ids are expected to be the interpreter's; if
             # they are not, the interpreter's list is the one with stacks.
             os_threads = {}
+        threads = self._threads(os_threads, remote, ipc_info, now)
+        process = self._process(stat, threads, now)
 
-        # Where the OS cannot name threads by the same id as the interpreter
-        # (macOS) the interpreter's own thread list is all there is. Main
-        # thread first, then the other interpreter threads, then threads the
-        # OS knows but the interpreter does not (on Windows those can have
-        # the lowest ids).
-        def order(tid: int) -> tuple[int, int]:
-            if tid not in remote:
-                return (2, tid)
-            return (0 if remote[tid][1] & ThreadStatus.MAIN_THREAD else 1, tid)
-
-        tids = sorted(os_threads or remote, key=order)
-        threads: list[Thread] = []
-        for tid in tids:
-            tstat = os_threads.get(tid)
-            interp, status, frames = remote.get(tid, (0, ThreadStatus.UNKNOWN, ()))
-            if tid in remote and tstat is not None and tstat.state:
-                # In wall mode the unwinder does not check CPU state and
-                # flags it UNKNOWN. The OS already told us, so fill it in.
-                status &= ~ThreadStatus.UNKNOWN
-                if tstat.state in RUNNABLE_STATES:
-                    status |= ThreadStatus.ON_CPU
-            cpu_percent = None
-            wait_percent = timeslice_rate = None
-            syscall = None
-            if tstat is not None:
-                cpu_percent, self._thread_cpu[tid] = _cpu_percent(
-                    self._thread_cpu.get(tid), now, tstat.utime + tstat.stime
-                )
-                if tstat.sched_wait is not None or tstat.timeslices >= 0:
-                    wait = tstat.sched_wait if tstat.sched_wait is not None else 0.0
-                    sched = _RateSample(now, (wait, float(max(tstat.timeslices, 0))))
-                    wait_rate, timeslice_rate = _rates(
-                        self._thread_sched.get(tid), now, sched.values
-                    )
-                    if tstat.sched_wait is not None and wait_rate is not None:
-                        wait_percent = 100.0 * wait_rate
-                    if tstat.timeslices < 0:
-                        timeslice_rate = None
-                    self._thread_sched[tid] = sched
-                if tstat.wait_reason >= 0:
-                    syscall = Syscall(
-                        name=wait_reason_name(tstat.wait_reason), number=tstat.wait_reason
-                    )
-                else:
-                    syscall = decode_syscall(tstat.syscall, files_by_fd)
-            threads.append(
-                Thread(
-                    tid=tid,
-                    name=tstat.name if tstat else "",
-                    interpreter_id=interp,
-                    status=status,
-                    state=tstat.state if tstat else "",
-                    user_time=tstat.utime if tstat else 0.0,
-                    system_time=tstat.stime if tstat else 0.0,
-                    cpu_percent=cpu_percent,
-                    frames=frames,
-                    syscall=syscall,
-                    sched_wait=tstat.sched_wait if tstat else None,
-                    sched_wait_percent=wait_percent,
-                    timeslices=tstat.timeslices if tstat else -1,
-                    timeslice_rate=timeslice_rate,
-                    wait_chain=tstat.wait_chain if tstat else None,
-                )
+        task_list: tuple[Task, ...] = ()
+        gc_list: tuple[GCGeneration, ...] = ()
+        if inspector is not None:
+            task_list = section(
+                "tasks", tasks, locked(lambda: inspector.sample(tasks=True).tasks()), ()
             )
-        for gone in set(self._thread_cpu) - set(tids):
-            del self._thread_cpu[gone]
-        for gone in set(self._thread_sched) - set(tids):
-            del self._thread_sched[gone]
 
+            def read_gc() -> tuple[GCGeneration, ...]:
+                with self._lock:
+                    records = inspector.gc_records()
+                    now_ns = time.perf_counter_ns()
+                return self._gc.update(records, now=time.monotonic(), now_ns=now_ns)
+
+            gc_list = section("gc", gc, read_gc, ())
+
+        return Snapshot(
+            timestamp=time.time(),
+            process=process,
+            threads=threads,
+            tasks=task_list,
+            gc=gc_list,
+            children=child_list,
+            ipc=ipc_info,
+            errors=errors,
+        )
+
+    def _process(self, stat: osproc.ProcessStat, threads: Sequence[Thread], now: float) -> Process:
+        """The :class:`Process` of ``stat``, with the rates since the last snapshot."""
+        rates = self._rates
+        fault_rate, major_fault_rate = rates.rates(
+            "faults", now, float(stat.page_faults), float(stat.major_faults)
+        )
+        throttled = rates.share(
+            "throttle", now, float(stat.cgroup.periods), float(stat.cgroup.throttled)
+        )
+        io = stat.io
+        if io is None:
+            rates.forget("io")
+        else:
+            read_rate, write_rate, read_count_rate, write_count_rate = rates.rates(
+                "io",
+                now,
+                float(io.read_bytes),
+                float(io.write_bytes),
+                float(io.read_count),
+                float(io.write_count),
+            )
+            io = replace(
+                io,
+                read_rate=read_rate,
+                write_rate=write_rate,
+                read_count_rate=read_count_rate,
+                write_count_rate=write_count_rate,
+            )
         switches, switch_rate = self._switches_rate(stat.ctx_switches, threads, now)
-        process = Process(
+        return Process(
             pid=self.pid,
             exe=stat.exe,
             cmdline=stat.cmdline,
@@ -807,13 +791,13 @@ class Monitor:
             user_time=stat.utime,
             system_time=stat.stime,
             uptime=max(time.time() - self._stats.start_time, 0.0),
-            cpu_percent=proc_cpu,
+            cpu_percent=rates.cpu_percent("cpu", now, stat.utime + stat.stime),
             page_faults=stat.page_faults,
             major_faults=stat.major_faults,
             fault_rate=fault_rate,
             major_fault_rate=major_fault_rate,
             limits=stat.limits,
-            cgroup=cgroup,
+            cgroup=replace(stat.cgroup, throttled_percent=throttled),
             cpus_allowed=stat.cpus_allowed,
             io=io,
             ctx_switches=switches,
@@ -825,37 +809,93 @@ class Monitor:
             priority=stat.priority,
         )
 
-        task_list: tuple[Task, ...] = ()
-        if tasks and inspector is not None:
-            try:
-                with self._lock:
-                    task_list = inspector.sample(tasks=True).tasks()
-            except ProcessExited:
-                raise
-            except Exception as e:
-                errors["tasks"] = f"{type(e).__name__}: {e}"
+    def _threads(
+        self,
+        os_threads: dict[int, osproc.ThreadStat],
+        remote: dict[int, tuple[int, ThreadStatus, tuple]],
+        ipc: IPC | None,
+        now: float,
+    ) -> tuple[Thread, ...]:
+        """The OS's and the interpreter's view of the threads, merged by thread id.
 
-        gc_list: tuple[GCGeneration, ...] = ()
-        if gc and inspector is not None:
-            try:
-                with self._lock:
-                    records = inspector.gc_records()
-                    now_ns = time.perf_counter_ns()
-                gc_list = self._gc.update(records, now=time.monotonic(), now_ns=now_ns)
-            except ProcessExited:
-                raise
-            except Exception as e:
-                errors["gc"] = f"{type(e).__name__}: {e}"
+        Where the OS cannot name threads by the same id as the interpreter
+        (macOS without root) the interpreter's own list is all there is.
+        Main thread first, then the other interpreter threads, then threads
+        the OS knows but the interpreter does not (on Windows those can
+        have the lowest ids).
+        """
 
-        return Snapshot(
-            timestamp=time.time(),
-            process=process,
-            threads=tuple(threads),
-            tasks=task_list,
-            gc=gc_list,
-            children=child_list,
-            ipc=ipc_info,
-            errors=errors,
+        def order(tid: int) -> tuple[int, int]:
+            if tid not in remote:
+                return (2, tid)
+            return (0 if remote[tid][1] & ThreadStatus.MAIN_THREAD else 1, tid)
+
+        files_by_fd = {f.fd: f for f in ipc.files} if ipc is not None else None
+        tids = sorted(os_threads or remote, key=order)
+        threads = tuple(
+            self._thread(tid, os_threads.get(tid), remote.get(tid), files_by_fd, now)
+            for tid in tids
+        )
+        self._rates.prune("thread cpu", tids)
+        self._rates.prune("sched", tids)
+        return threads
+
+    def _thread(
+        self,
+        tid: int,
+        tstat: osproc.ThreadStat | None,
+        remote: tuple[int, ThreadStatus, tuple] | None,
+        files_by_fd: dict[int, Any] | None,
+        now: float,
+    ) -> Thread:
+        interp, status, frames = remote or (0, ThreadStatus.UNKNOWN, ())
+        if tstat is None:
+            return Thread(
+                tid=tid,
+                name="",
+                interpreter_id=interp,
+                status=status,
+                state="",
+                user_time=0.0,
+                system_time=0.0,
+                cpu_percent=None,
+                frames=frames,
+            )
+        if remote is not None and tstat.state:
+            # In wall mode the unwinder does not check CPU state and flags
+            # it UNKNOWN. The OS already told us, so fill it in.
+            status &= ~ThreadStatus.UNKNOWN
+            if tstat.state in RUNNABLE_STATES:
+                status |= ThreadStatus.ON_CPU
+        wait_percent = timeslice_rate = None
+        if tstat.sched_wait is not None or tstat.timeslices >= 0:
+            wait = tstat.sched_wait if tstat.sched_wait is not None else 0.0
+            wait_rate, timeslice_rate = self._rates.rates(
+                ("sched", tid), now, wait, float(max(tstat.timeslices, 0))
+            )
+            if tstat.sched_wait is not None and wait_rate is not None:
+                wait_percent = 100.0 * wait_rate
+            if tstat.timeslices < 0:
+                timeslice_rate = None
+        return Thread(
+            tid=tid,
+            name=tstat.name,
+            interpreter_id=interp,
+            status=status,
+            state=tstat.state,
+            user_time=tstat.utime,
+            system_time=tstat.stime,
+            cpu_percent=self._rates.cpu_percent(
+                ("thread cpu", tid), now, tstat.utime + tstat.stime
+            ),
+            frames=frames,
+            syscall=decode_syscall(tstat.syscall, files_by_fd),
+            wait_reason=tstat.wait_reason,
+            sched_wait=tstat.sched_wait,
+            sched_wait_percent=wait_percent,
+            timeslices=tstat.timeslices,
+            timeslice_rate=timeslice_rate,
+            wait_chain=tstat.wait_chain,
         )
 
     def _switches_rate(
@@ -869,11 +909,9 @@ class Monitor:
         which a thread exiting in between cannot drive negative.
         """
         if total >= 0:
-            sample = _RateSample(now, (float(total),))
-            (rate,) = _rates(self._switches, now, sample.values)
-            self._switches = sample
+            (rate,) = self._rates.rates("switches", now, float(total))
             return total, rate
-        self._switches = None
+        self._rates.forget("switches")
         known = [t for t in threads if t.timeslices >= 0]
         if not known:
             return -1, None
@@ -882,8 +920,7 @@ class Monitor:
     def _children(self, now: float) -> tuple[ChildProcess, ...]:
         stats = self._stats.children()
         seen = {c.pid for c in stats}
-        for gone in set(self._child_cpu) - seen:
-            del self._child_cpu[gone]
+        self._rates.prune("child cpu", seen)
         for gone in set(self._child_python) - seen:
             del self._child_python[gone]
         out: list[ChildProcess] = []
@@ -895,9 +932,6 @@ class Monitor:
                     self.limited is not None and osproc.looks_like_python(c.pid)
                 )
                 self._child_python[c.pid] = (c.name, python)
-            cpu_percent, self._child_cpu[c.pid] = _cpu_percent(
-                self._child_cpu.get(c.pid), now, c.utime + c.stime
-            )
             out.append(
                 ChildProcess(
                     pid=c.pid,
@@ -911,7 +945,9 @@ class Monitor:
                     user_time=c.utime,
                     system_time=c.stime,
                     uptime=max(time.time() - c.start_time, 0.0) if c.start_time else 0.0,
-                    cpu_percent=cpu_percent,
+                    cpu_percent=self._rates.cpu_percent(
+                        ("child cpu", c.pid), now, c.utime + c.stime
+                    ),
                 )
             )
         return tuple(out)

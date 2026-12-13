@@ -126,21 +126,23 @@ def _waiting_threads(snap: Snapshot) -> dict[int, tuple[Thread, str]]:
     return out
 
 
-def _syscall_text(t: Thread) -> str:
-    if t.syscall is None:
-        return ""
-    return t.syscall.name if t.syscall.fd < 0 else f"{t.syscall.name}(fd {t.syscall.fd})"
-
-
-def _syscall_note(t: Thread, snap: Snapshot) -> str:
-    """One line on the call a thread is blocked in and what its descriptor is."""
+def _kernel_text(t: Thread) -> str:
+    """The threads table's kernel column: the system call, or the wait reason."""
     sc = t.syscall
     if sc is None:
+        return t.wait_reason
+    return sc.name if sc.fd < 0 else f"{sc.name}(fd {sc.fd})"
+
+
+def _kernel_note(t: Thread, snap: Snapshot) -> str:
+    """One line on what a thread is blocked in, what it waits for and what its descriptor is."""
+    if not t.kernel_wait:
         return ""
-    note = f"in {sc.describe()}"
+    note = f"in {t.kernel_wait}"
     if t.wait_chain is not None:
         note += f", waits for {t.wait_chain.describe()}"
-    if snap.ipc is None or sc.fd < 0:
+    sc = t.syscall
+    if sc is None or snap.ipc is None or sc.fd < 0:
         return note
     f = snap.ipc.file(sc.fd)
     if f is None:
@@ -779,7 +781,7 @@ class InspectorApp(App[int]):
         ]
         if wait:
             columns.append(("wait", "wait%"))
-        columns += [("utime", "utime"), ("syscall", "syscall"), ("where", "where")]
+        columns += [("utime", "utime"), ("kernel", "kernel"), ("where", "where")]
         for name, column, descending in THREAD_SORTS:
             if name == self.thread_sort:
                 columns = [
@@ -813,7 +815,7 @@ class InspectorApp(App[int]):
             ]
             if wait:
                 cells.append(percent(t.sched_wait_percent))
-            cells += [f"{t.user_time + t.system_time:.2f}", _syscall_text(t), _top_frame(t.frames)]
+            cells += [f"{t.user_time + t.system_time:.2f}", _kernel_text(t), _top_frame(t.frames)]
             if needle and not _matches(
                 needle, t.tid, t.name, t.status.describe(), t.state, cells[-2], cells[-1]
             ):
@@ -829,8 +831,8 @@ class InspectorApp(App[int]):
         if t is not None:
             self._last_thread = t
             note = ""
-            if t.syscall is not None and self.snapshot is not None:
-                note = _syscall_note(t, self.snapshot)
+            if self.snapshot is not None:
+                note = _kernel_note(t, self.snapshot)
             panel.show(f"[{t.tid}] {t.name}  {t.status.describe()}", t.frames, note=note)
             return
         last = self._last_thread

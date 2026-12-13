@@ -58,7 +58,6 @@ from .common import (
     pid_exists,
     ptrace_scope,
     rlimit,
-    wait_reason_name,
 )
 from .stats import ProcessStats
 
@@ -84,5 +83,4 @@ __all__ = [
     "pid_exists",
     "ptrace_scope",
     "rlimit",
-    "wait_reason_name",
 ]

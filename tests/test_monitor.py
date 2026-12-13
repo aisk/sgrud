@@ -62,12 +62,12 @@ def test_threads_have_names_status_and_stacks(snapshot, monitor):
         # The sleeping thread waits in the kernel, which says why, and counts
         # its context switches.
         assert idle.timeslices > 0
-        waits = [idle.syscall]
+        waits = [idle.wait_reason]
         for _ in range(5):
             if any(waits):
                 break
             time.sleep(0.05)
-            waits.append(monitor.snapshot(tasks=False, gc=False).thread(idle.tid).syscall)
+            waits.append(monitor.snapshot(tasks=False, gc=False).thread(idle.tid).wait_reason)
         assert any(waits), waits
 
     # A thread sleeping inside time.sleep sits under a <native> marker frame.

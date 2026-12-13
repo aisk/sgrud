@@ -515,7 +515,7 @@ def test_a_wait_on_a_mutex_corroborates_a_lock():
 
 @pytest.mark.parametrize("reason", ["DelayExecution", "WrQueue", "WrUserRequest"])
 def test_windows_idle_wait_reasons_are_not_stuck(reason):
-    assert diagnose(stuck_series(thread(1, LOCKED_A, syscall=Syscall(reason, 4)))) == []
+    assert diagnose(stuck_series(thread(1, LOCKED_A, wait_reason=reason))) == []
 
 
 def test_job_memory_near_its_limit():
@@ -554,9 +554,9 @@ def test_efficiency_mode_is_a_warning_when_the_process_is_busy():
 
 
 def test_threads_waiting_for_the_job_cpu_rate_are_throttled():
-    rate = Syscall("WrCpuRateControl", 24)
     p = process(job=Job(in_job=True, cpu_rate=0.5, cpu_hard_cap=True))
-    (finding,) = diagnose([snap(0, [thread(1, LOCKED_A, syscall=rate)], process=p)])
+    waiting = thread(1, LOCKED_A, wait_reason="WrCpuRateControl")
+    (finding,) = diagnose([snap(0, [waiting], process=p)])
     assert finding.code == "cpu-throttled"
     assert "0.5 cores" in finding.detail
 

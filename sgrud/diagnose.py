@@ -423,7 +423,9 @@ def _idle_wait(t: Thread) -> bool:
         return True  # no Python code running at all
     if any(_in(f, m) and _method(f) == name for f in t.frames[:3] for m, name in IDLE_WAITS):
         return True
-    return t.syscall is not None and t.syscall.name in IDLE_SYSCALLS | IDLE_WAIT_REASONS
+    if t.syscall is not None and t.syscall.name in IDLE_SYSCALLS:
+        return True
+    return t.wait_reason in IDLE_WAIT_REASONS
 
 
 def _in_lock(t: Thread) -> bool:
@@ -497,8 +499,8 @@ def _moved(hotspots: Hotspots | None, tid: int) -> bool:
 def _stuck_text(x: _Stuck) -> str:
     leaf = leaf_frame(x.thread.frames)
     text = f"{_label(x.thread)} at {_where(leaf) if leaf else '?'}"
-    if x.thread.syscall is not None:
-        text += f" in {x.thread.syscall.describe()}"
+    if x.thread.kernel_wait:
+        text += f" in {x.thread.kernel_wait}"
     if x.thread.wait_chain is not None:
         text += f", waiting for {x.thread.wait_chain.describe()}"
     return text
@@ -858,9 +860,7 @@ def _cpu_rules(snaps: Sequence[Snapshot], hotspots: Hotspots | None) -> list[Fin
                 "Threads wait out the rest of each period once the quota is used up.",
             )
         )
-    rate_waits = [
-        t for s in snaps for t in s.threads if t.syscall and t.syscall.name == "WrCpuRateControl"
-    ]
+    rate_waits = [t for s in snaps for t in s.threads if t.wait_reason == "WrCpuRateControl"]
     if rate_waits:
         job = last.job
         seen = len({t.tid for t in rate_waits})

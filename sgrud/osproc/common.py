@@ -27,13 +27,6 @@ HAS_THREAD_STATS = not MACOS or (hasattr(os, "geteuid") and os.geteuid() == 0)
 RUNNABLE_STATES = frozenset({"running", "ready", "standby", "deferred-ready"})
 
 
-def wait_reason_name(reason: int) -> str:
-    """The name of a Windows ``KWAIT_REASON``, ``wait N`` for one sgrud does not know."""
-    from ..winapi import WAIT_REASONS
-
-    return WAIT_REASONS.get(reason, f"wait {reason}")
-
-
 def ensure_supported() -> None:
     if not (LINUX or MACOS or WINDOWS):
         raise NotSupported(f"sgrud supports Linux, macOS and Windows, not {sys.platform}")
@@ -103,9 +96,9 @@ class ThreadStat:
     #: the thread was put on a CPU, -1 where unknown.
     sched_wait: float | None = None
     timeslices: int = -1
-    #: Windows: the ``KWAIT_REASON`` of a waiting thread, -1 otherwise, and
-    #: what Wait Chain Traversal found it waiting for.
-    wait_reason: int = -1
+    #: Windows: the name of a waiting thread's ``KWAIT_REASON``, "" otherwise,
+    #: and what Wait Chain Traversal found it waiting for.
+    wait_reason: str = ""
     wait_chain: WaitChain | None = None
 
 

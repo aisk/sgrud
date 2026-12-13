@@ -88,8 +88,8 @@ def format_thread(t: Thread, *, frames: bool = True, max_frames: int | None = No
     )
     if t.sched_wait_percent is not None:
         head += f" wait={t.sched_wait_percent:.1f}%"
-    if t.syscall is not None:
-        head += f"  in {t.syscall.describe()}"
+    if t.kernel_wait:
+        head += f"  in {t.kernel_wait}"
     lines = [head]
     if t.wait_chain is not None:
         lines.append(f"    waits for {t.wait_chain.describe()}")

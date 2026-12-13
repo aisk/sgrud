@@ -89,10 +89,14 @@ class Thread:
     cpu_percent: float | None
     #: Leaf frame first.
     frames: tuple[Frame, ...] = ()
-    #: The system call the thread is blocked in (Linux) or why the kernel
-    #: has it waiting (Windows), ``None`` when it is running, not in one,
-    #: or the platform does not say.
+    #: The system call the thread is blocked in (Linux), ``None`` when it
+    #: is running, not in one, or the platform does not say.
     syscall: Syscall | None = None
+    #: Why the kernel has the thread waiting (Windows' ``KWAIT_REASON``):
+    #: ``UserRequest`` for a wait on a handle, ``DelayExecution`` for
+    #: ``Sleep``, ``WrQueue`` for an I/O completion port, ... "" when it is
+    #: not waiting or the platform does not say.
+    wait_reason: str = ""
     #: Seconds the thread has spent runnable but waiting for a CPU, from
     #: ``/proc/<pid>/task/<tid>/schedstat``. ``None`` where the kernel does
     #: not keep scheduler statistics or the platform is not Linux.
@@ -119,6 +123,13 @@ class Thread:
         return bool(self.status & ThreadStatus.MAIN_THREAD)
 
     @property
+    def kernel_wait(self) -> str:
+        """What the kernel has the thread blocked in: the system call or the wait reason."""
+        if self.syscall is not None:
+            return self.syscall.describe()
+        return self.wait_reason
+
+    @property
     def leaf(self) -> Frame | None:
         """The innermost frame with a line, see :func:`leaf_frame`."""
         return leaf_frame(self.frames)
@@ -127,10 +138,6 @@ class Thread:
 @dataclass(frozen=True, slots=True)
 class Syscall:
     """A system call a thread is blocked in, from ``/proc/<pid>/task/<tid>/syscall``.
-
-    On Windows ``name`` is the kernel's wait reason instead (``UserRequest``
-    for a wait on a handle, ``DelayExecution`` for ``Sleep``, ``WrQueue``
-    for an I/O completion port, ...), ``number`` its ``KWAIT_REASON``.
 
     Only the facts the kernel reports: the call and its arguments. ``fd``
     is the descriptor the call operates on for the calls that take one

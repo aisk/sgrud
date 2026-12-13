@@ -20,7 +20,6 @@ from sgrud.models import (
     Process,
     SharedMapping,
     Snapshot,
-    Syscall,
     Task,
     Thread,
     ThreadStatus,
@@ -171,7 +170,7 @@ WINDOWS_SNAPSHOT = Snapshot(
     threads=(
         dataclasses.replace(
             thread(1, "main"),
-            syscall=Syscall("UserRequest", 6),
+            wait_reason="UserRequest",
             timeslices=12,
             wait_chain=WaitChain(
                 (WaitNode("mutex", "owned", "lock"), WaitNode("thread", "blocked", pid=7, tid=8)),

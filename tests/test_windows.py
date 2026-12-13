@@ -189,7 +189,7 @@ def test_process_stats_threads_carry_windows_state():
         stats.close()
     me = threads[threading.get_native_id()]
     assert me.state == "running" and me.timeslices > 0
-    assert any(t.wait_reason >= 0 for t in threads.values()) or len(threads) == 1
+    assert any(t.wait_reason for t in threads.values()) or len(threads) == 1
 
 
 def test_process_stats_find_wait_chains_in_the_background():

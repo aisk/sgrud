@@ -354,7 +354,7 @@ The Process tab breaks memory down as far as the platform allows, see [Platforms
 
 ### Threads
 
-Every thread with its state, CPU share and live Python stack. On Linux the tab adds the system call a sleeping thread sits in and the descriptor it is on, `read(fd 4)` say. On Windows it adds the kernel's wait reason instead: `UserRequest` for a wait on a handle (a lock, an event, a socket), `DelayExecution` for `Sleep`, `WrQueue` for an I/O completion port or the thread pool, `WrLpcReply` for a call into another process, `WrCpuRateControl` for a job's CPU cap. For a thread waiting on something Wait Chain Traversal can follow (a mutex, a critical section, a COM or ALPC call, SendMessage, another thread or process) the stack panel adds the chain: what it waits for, which thread owns it, what that thread waits for, across processes. Only what the kernel reports is shown: a `futex` wait is a lock or the GIL, and the Python stack next to it says which. Where the kernel reports it (Linux) a `wait%` column shows the share of time each thread was runnable but had no CPU.
+Every thread with its state, CPU share and live Python stack. Its `kernel` column says what the kernel has a sleeping thread blocked in. On Linux that is the system call and the descriptor it is on, `read(fd 4)` say (`Thread.syscall`). On Windows it is the kernel's wait reason (`Thread.wait_reason`): `UserRequest` for a wait on a handle (a lock, an event, a socket), `DelayExecution` for `Sleep`, `WrQueue` for an I/O completion port or the thread pool, `WrLpcReply` for a call into another process, `WrCpuRateControl` for a job's CPU cap. For a thread waiting on something Wait Chain Traversal can follow (a mutex, a critical section, a COM or ALPC call, SendMessage, another thread or process) the stack panel adds the chain: what it waits for, which thread owns it, what that thread waits for, across processes. Only what the kernel reports is shown: a `futex` wait is a lock or the GIL, and the Python stack next to it says which. Where the kernel reports it (Linux) a `wait%` column shows the share of time each thread was runnable but had no CPU.
 
 ### Tasks
 
@@ -418,7 +418,7 @@ with Monitor.attach(pid) as m:  # or Monitor.spawn(["python", "app.py"])
     )
     print([(c.pid, c.python, c.rss) for c in snap.children])
     print(snap.ipc.num_fds, snap.ipc.locks, [(f.fd, f.kind, f.target) for f in snap.ipc.files])
-    print([(t.name, t.syscall.describe()) for t in snap.threads if t.syscall])
+    print([(t.name, t.kernel_wait) for t in snap.threads if t.kernel_wait])  # syscall or wait reason
     print([t.wait_chain.describe() for t in snap.threads if t.wait_chain])  # Windows
     print(snap.process.job, snap.process.commit, snap.process.priority)  # Windows
     print(snap.ipc.handle_types)  # Windows: handles by object type

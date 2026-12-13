@@ -159,7 +159,7 @@ async def test_tui_ipc_tab(monitor):
         await pilot.press("1")
         await pilot.pause()
         threads = app.query_one("#threads-table", DataTable)
-        assert "syscall" in [str(c.label) for c in threads.columns.values()]
+        assert "kernel" in [str(c.label) for c in threads.columns.values()]
 
 
 async def test_tui_marks_vanished_thread_stale():

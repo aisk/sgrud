@@ -220,7 +220,7 @@ def test_cpu_wait_and_switches_from_per_thread_scheduler_figures(monkeypatch):
         assert "wait=" in format_thread(t101)[0]
         rows = dict(activity_rows(p))
         assert rows["cpu wait"][1] == ("total", "9.8s")
-        assert m._thread_sched.keys() == {101, 103}
+        assert m._rates.ids("sched") == {101, 103}
 
 
 def test_activity_rows_leave_out_what_is_unknown():
