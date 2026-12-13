@@ -40,8 +40,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- `load_recording` and `Recording` live in `sgrud.recording` and are exported from `sgrud`;
-  `sgrud.tui` still re-exports them.
+- `load_recording`, `Recording` and `snapshot_json` live in `sgrud.recording`; `sgrud.tui` no
+  longer re-exports the first two and `sgrud.watch` no longer has the last.
+- `sgrud.osproc` is a package with one backend per platform (`sgrud.osproc.linux`, `.windows`,
+  `.macos`); `ProcessStats.backend` holds this platform's. `sgrud.macproc` is now
+  `sgrud.osproc.macos`, and the Linux parsers moved to `sgrud.osproc.linux`.
+- The watch metrics registry (`Metric`, `METRICS`) moved from `sgrud.watch` to `sgrud.figures`.
+- The Windows wait reason is `Thread.wait_reason` instead of `Thread.syscall`, which is Linux's
+  system call alone; `Thread.kernel_wait` gives whichever the platform has. The threads table's
+  `syscall` column is now `kernel`.
+- `format_snapshot(frames=...)` is `format_snapshot(stacks=...)`, so `Sections.flags()` fits both
+  it and `Monitor.snapshot`.
+- The executable name is taken from Windows and POSIX paths alike everywhere, so a recording made
+  on Windows shows `python.exe` rather than its whole path on Linux.
 
 ## [0.3.0] - 2026-12-13
 
